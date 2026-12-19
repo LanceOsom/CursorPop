@@ -1,0 +1,278 @@
+//! Background Raw Input sink.
+//!
+//! A hidden message-only window (`HWND_MESSAGE`) registers for mouse raw
+//! input with `RIDEV_INPUTSINK`, so `WM_INPUT` arrives even when another app
+//! is in the foreground. The message loop hands each `WM_INPUT` straight to
+//! [`handle_raw_message`], which parses the `RAWMOUSE` delta and queues it;
+//! nothing is polled and no global hook (`WH_MOUSE_LL`) is installed.
+//!
+//! Idle cost: one hidden window, zero allocations per event (an aligned
+//! 128-byte stack buffer covers every real `RAWINPUT` packet).
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::io;
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK,
+    RID_INPUT, RIM_TYPEMOUSE, MOUSE_MOVE_ABSOLUTE,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, HWND_MESSAGE, WM_INPUT, WNDCLASSW,
+};
+
+const CLASS_NAME: &str = "CursorPopRawInputSink";
+/// Plenty for real devices; pathological overflow simply drops the oldest.
+const QUEUE_CAP: usize = 512;
+
+/// One relative mouse motion report.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MouseDelta {
+    pub dx: i32,
+    pub dy: i32,
+    /// Timestamp (ms) taken from the message's own time, so input that sat
+    /// queued behind a modal menu is not mistaken for fresh fast motion.
+    pub t_ms: u64,
+}
+
+thread_local! {
+    static QUEUE: RefCell<VecDeque<MouseDelta>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// Owns the hidden sink window. Dropping it unregisters raw input.
+pub struct RawInputSink {
+    hwnd: HWND,
+}
+
+impl RawInputSink {
+    /// Create the message-only window and register for background mouse
+    /// raw input (`RIDEV_INPUTSINK`, usage page 1 / usage 2).
+    pub fn create() -> io::Result<Self> {
+        unsafe {
+            let hinstance = GetModuleHandleW(null());
+            let class_name = wide(CLASS_NAME);
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(sink_wndproc),
+                hInstance: hinstance,
+                lpszClassName: class_name.as_ptr(),
+                ..zeroed()
+            };
+            // 0 is acceptable here if the class already exists in this process.
+            RegisterClassW(&wc);
+
+            let title = wide("CursorPop Raw Input Sink");
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                hinstance,
+                null(),
+            );
+            if hwnd.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+
+            let rid = RAWINPUTDEVICE {
+                usUsagePage: 0x01, // generic desktop controls
+                usUsage: 0x02,     // mouse
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: hwnd,
+            };
+            if RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+                let err = io::Error::last_os_error();
+                DestroyWindow(hwnd);
+                return Err(err);
+            }
+
+            Ok(Self { hwnd })
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+}
+
+impl Drop for RawInputSink {
+    fn drop(&mut self) {
+        unsafe {
+            // Destroying the target window drops the RIDEV_INPUTSINK
+            // registration along with it.
+            DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+/// Window proc for the sink. The main loop normally intercepts `WM_INPUT`
+/// itself for the lowest possible latency; this is the fallback path.
+unsafe extern "system" fn sink_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_INPUT {
+        let now = windows_sys::Win32::System::SystemInformation::GetTickCount64();
+        handle_raw_message(lparam, now);
+        return 0;
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Parse a `WM_INPUT` message (`lparam` is an `HRAWINPUT`) and queue the
+/// mouse delta. Non-mouse, absolute (tablet / RDP) and empty reports are
+/// ignored. `t_ms` is the event timestamp to associate with the delta.
+///
+/// # Safety
+/// `lparam` must be the `lparam` of a genuine `WM_INPUT` message.
+pub unsafe fn handle_raw_message(lparam: LPARAM, t_ms: u64) {
+    let hraw = lparam as *mut c_void;
+    if hraw.is_null() {
+        return;
+    }
+
+    let header_size = size_of::<RAWINPUTHEADER>() as u32;
+    let mut size: u32 = 0;
+    let probe = GetRawInputData(hraw, RID_INPUT, null_mut(), &mut size, header_size);
+    if probe == u32::MAX || size == 0 {
+        return;
+    }
+
+    // RAWINPUT contains pointers, so its buffer must be 8-byte aligned.
+    // 16 x u64 = 128 bytes covers every real packet (RAWINPUT is 48 bytes
+    // on x64) with zero heap allocation.
+    const STACK_BUF: usize = 128;
+    let mut stack = [0u64; STACK_BUF / 8];
+    // `heap` keeps any over-sized buffer alive for the duration of the call.
+    let (ptr, _heap) = if (size as usize) <= STACK_BUF {
+        (stack.as_mut_ptr() as *mut u8, None)
+    } else {
+        let words = (size as usize).div_ceil(8);
+        let mut v = vec![0u64; words];
+        let p = v.as_mut_ptr() as *mut u8;
+        (p, Some(v))
+    };
+
+    let read = GetRawInputData(hraw, RID_INPUT, ptr as *mut c_void, &mut size, header_size);
+    if read == u32::MAX || (read as usize) < size_of::<RAWINPUT>() {
+        return;
+    }
+
+    let raw = &*(ptr as *const RAWINPUT);
+    if raw.header.dwType != RIM_TYPEMOUSE {
+        return;
+    }
+    let mouse = raw.data.mouse;
+    // Absolute coordinates come from tablets / Remote Desktop and carry no
+    // meaningful velocity; legacy relative fields are the only useful signal.
+    if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0 {
+        return;
+    }
+    if mouse.lLastX == 0 && mouse.lLastY == 0 {
+        return;
+    }
+
+    push(MouseDelta {
+        dx: mouse.lLastX,
+        dy: mouse.lLastY,
+        t_ms,
+    });
+}
+
+fn push(d: MouseDelta) {
+    QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        if q.len() >= QUEUE_CAP {
+            q.pop_front();
+        }
+        q.push_back(d);
+    });
+}
+
+/// Move every queued delta into `f`, in arrival order. Allocation-free.
+pub fn drain_into<F: FnMut(MouseDelta)>(mut f: F) {
+    QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        while let Some(d) = q.pop_front() {
+            f(d);
+        }
+    });
+}
+
+/// Number of deltas waiting to be drained (diagnostics / tests).
+#[cfg(test)]
+pub fn pending() -> usize {
+    QUEUE.with(|q| q.borrow().len())
+}
+
+/// UTF-16, NUL-terminated.
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_preserves_order_and_empties_queue() {
+        // The queue is thread-local: run on a dedicated thread so parallel
+        // tests cannot observe our entries.
+        std::thread::spawn(|| {
+            for i in 0..5 {
+                push(MouseDelta {
+                    dx: i,
+                    dy: -i,
+                    t_ms: 100 + i as u64,
+                });
+            }
+            assert_eq!(pending(), 5);
+            let mut got = Vec::new();
+            drain_into(|d| got.push(d));
+            assert_eq!(got.len(), 5);
+            for (i, d) in got.iter().enumerate() {
+                assert_eq!(d.dx, i as i32);
+                assert_eq!(d.dy, -(i as i32));
+                assert_eq!(d.t_ms, 100 + i as u64);
+            }
+            assert_eq!(pending(), 0);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn queue_is_bounded_and_drops_oldest() {
+        std::thread::spawn(|| {
+            for i in 0..(QUEUE_CAP + 10) {
+                push(MouseDelta {
+                    dx: i as i32,
+                    dy: 0,
+                    t_ms: i as u64,
+                });
+            }
+            assert_eq!(pending(), QUEUE_CAP);
+            let mut first = None;
+            drain_into(|d| {
+                if first.is_none() {
+                    first = Some(d.dx);
+                }
+            });
+            assert_eq!(first, Some(10), "oldest entries must be dropped first");
+        })
+        .join()
+        .unwrap();
+    }
+}
