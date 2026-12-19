@@ -638,10 +638,16 @@ max_box_px = 120.0
         assert!(rendered.contains("hold_ms = 450"));
         assert_eq!(parse(&rendered).unwrap().hold_ms, 450);
 
-        // A v4 file with the new default round-trips too.
+        // A v4 file with the new default round-trips too. The faster shrink
+        // is a code-side timeline constant, so v4 config defaults/migration
+        // stay untouched.
+        assert_eq!(CONFIG_VERSION, 4);
+        assert_eq!(DEFAULT_HOLD_MS, 100);
+        assert_eq!(parse("config_version = 4\nhold_ms = 100\n").unwrap().hold_ms, 100);
         let fresh = parse(&render_toml(&Config::default())).unwrap();
         assert_eq!(fresh.hold_ms, DEFAULT_HOLD_MS);
         assert_eq!(fresh.hold_ms, 100);
+        assert_eq!(fresh.config_version, Some(CONFIG_VERSION));
     }
 
     #[test]

@@ -52,8 +52,9 @@ use crate::dlog;
 /// Critically damped grow duration.
 pub const GROW_MS: f32 = 150.0;
 /// Critically damped settle (shrink) duration. Short enough that stopping a
-/// shake snaps back to 1.0x promptly with no lingering tail.
-pub const SHRINK_MS: f32 = 150.0;
+/// shake snaps back to 1.0x promptly with no lingering tail, while the ζ = 1.0
+/// ease still starts and lands with zero velocity (no snap, no overshoot).
+pub const SHRINK_MS: f32 = 110.0;
 /// Fallback pacing interval when DWM composition / `DwmFlush` is unavailable.
 pub const FALLBACK_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
@@ -2117,7 +2118,7 @@ mod tests {
         }
 
         // Nearly settled just before the end; finished exactly at `total`.
-        assert!(scale_at(total - 1.0, max, hold).unwrap() < 1.001);
+        assert!(scale_at(total - 1.0, max, hold).unwrap() < 1.0015);
         assert!(scale_at(total, max, hold).is_none());
         assert!(scale_at(total + 50.0, max, hold).is_none());
         assert!(scale_at(-1.0, max, hold).is_none());
@@ -2157,21 +2158,29 @@ mod tests {
     fn default_pop_settles_quickly_with_critically_damped_spring() {
         let hold = crate::config::DEFAULT_HOLD_MS as f32;
         assert_eq!(crate::config::DEFAULT_HOLD_MS, 100);
+        assert_eq!(crate::config::CONFIG_VERSION, 4);
         assert!(
-            (140.0..=160.0).contains(&SHRINK_MS),
-            "settle phase must be short: {SHRINK_MS} ms"
+            (105.0..=115.0).contains(&SHRINK_MS),
+            "settle phase must be snappy: {SHRINK_MS} ms"
         );
-        assert_eq!(SHRINK_MS, 150.0);
-        assert_eq!(GROW_MS + hold + SHRINK_MS, 400.0);
+        assert_eq!(SHRINK_MS, 110.0);
+        assert_eq!(GROW_MS + hold + SHRINK_MS, 360.0);
 
         let max = crate::config::DEFAULT_MAX_SCALE;
         let shrink_start = GROW_MS + hold;
 
-        // Still at exactly max_scale right up to the end of the shorter hold.
+        // Still at exactly max_scale right up to the end of the 100 ms hold.
         assert!((scale_at(shrink_start - 0.001, max, hold).unwrap() - max).abs() < 1e-3);
 
+        // Zero initial-velocity jump at the hold -> settle hand-off.
+        let just_started = scale_at(shrink_start + 0.01, max, hold).unwrap();
+        assert!(
+            max - just_started < (max - 1.0) * 0.001,
+            "settle must start with ~zero velocity ({just_started})"
+        );
+
         // Critically damped settle: monotonic fall, no overshoot below 1.0x,
-        // mostly settled halfway through the 150 ms phase, gone at 400 ms.
+        // mostly settled halfway through the 110 ms phase, gone at 360 ms.
         let mut prev = max;
         let mut t = shrink_start;
         while t < shrink_start + SHRINK_MS {
@@ -2186,11 +2195,19 @@ mod tests {
             mid < 1.0 + (max - 1.0) * 0.2,
             "settle should be mostly done at mid-phase ({mid})"
         );
+        // The first 60 Hz frame (~16.7 ms into settle) already moves past the
+        // sticky startup but stays a soft ease-in rather than a snap.
+        let first_frame = scale_at(shrink_start + 1000.0 / 60.0, max, hold).unwrap();
+        assert!(
+            first_frame < max && max - first_frame < (max - 1.0) * 0.35,
+            "first settle frame should be crisp, not a snap ({first_frame})"
+        );
         // No tail float: the last 1% of the phase contributes < 0.001 and the
         // critically damped curve has no oscillatory tail.
         assert!(1.0 - spring_ease(0.99) < 0.001, "tail float");
         assert!(spring_ease(0.9) > 0.99, "must settle fast without float");
         assert!(scale_at(shrink_start + SHRINK_MS, max, hold).is_none());
+        assert!(scale_at(GROW_MS + hold + SHRINK_MS - 0.001, max, hold).unwrap() - 1.0 < 1e-3);
     }
 
     #[test]

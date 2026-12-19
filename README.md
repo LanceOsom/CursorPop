@@ -116,7 +116,7 @@ exercised on demand.
 ### Animation
 
 Critically damped spring grow (`150 ms`) → hold (`hold_ms`, default `100 ms`)
-→ critically damped spring settle (`150 ms`) back to 1.0x — `400 ms` total
+→ critically damped spring settle (`110 ms`) back to 1.0x — `360 ms` total
 with defaults. The normalized spring response (ζ = 1.0, ω = 7) starts with
 zero velocity, rises monotonically, and lands at exactly its target with no
 overshoot and a negligible tail (the last 1% of each phase moves < 0.001) —
@@ -279,7 +279,8 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
   re-arm inside the original cooldown, pure slow drift suppression,
   alternation false-positive guard, rejection outcomes, suppression state
   mapping incl. `QUNS_BUSY` allowed, overlay math/critically damped spring
-  timeline/faster 400 ms default settle/no-snap boundary/no-tail checks,
+  timeline/faster 360 ms default settle (110 ms shrink)/no-snap boundary/
+  zero-initial-velocity/no-tail checks,
   `IDC_HAND` / `IDC_IBEAM` / `IDC_WAIT` / hidden-cursor filtering with
   `arrow_only_pop` on and off, vector-arrow cache reuse, vector-arrow checks,
   in-memory GDI custom alpha cursor extraction, legacy 24bpp/zero-alpha
@@ -288,17 +289,17 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
   menu id mapping, debug-disabled no-op).
 * `cargo build --release` — succeeds with zero warnings; `cursorpop.exe`
   is **526,336 bytes (514.0 KB / 0.50 MB)**, SHA-256
-  `F1C4CB4AC03777B3FCE57603EFC3C3CBE5C83664EA765C1C2F728DED31CE8129`.
+  `D636974BD3B5E83DF5FD761A630FD871A1871C0FF6E7A683AAA06ABAFF35B8E6`.
 * `devkit.check()` and `devkit.audit()` results are recorded in the handoff
   for this change.
-* A running instance (PID 24348, started from `target\release`) was stopped
+* A running instance (PID 31528, started from `target\release`) was stopped
   with the user's explicit approval to unlock the release binary; the rebuilt
-  exe was **not** launched for this detector boundary/re-arm pass (no
-  `cursorpop` process started, no live debug log written).
+  exe was **not** launched for this faster-settle pass (no `cursorpop`
+  process started, no live debug log written).
 
 Not verified (the exe was deliberately not launched):
 
-* Live shake → pop on real hardware with the faster 100 ms hold / 150 ms
+* Live shake → pop on real hardware with the faster 100 ms hold / 110 ms
   critically damped settle and `DwmFlush` pacing, mid-animation multi-monitor
   or DPI-change rebase, `arrow_only_pop`
   skipping a real `IDC_HAND`/`IDC_IBEAM` cursor (unit-tested with real
