@@ -4,13 +4,16 @@
 //! * Raw input events arrive at up to 1000+ Hz, where each individual delta
 //!   can be ~1 px. Deltas are therefore accumulated into small fixed time
 //!   buckets (10 ms) so velocity/step thresholds are polling-rate agnostic.
-//! * Buckets live in a ring buffer covering `window_ms` (~350 ms).
+//! * Buckets live in a ring buffer covering `window_ms` (default 750 ms,
+//!   enough for a ~3 Hz hand wiggle to complete 5 swings).
 //! * The buffer is cut into runs of consecutive same-direction X motion
 //!   ("segments"). A shake is reported only when the trailing run has at
-//!   least `min_reversals + 1` alternating segments, every one of them
-//!   travelling fast enough, and the entire path fits inside a tight
-//!   `max_box_px` bounding box — i.e. shaking in place, not sweeping across
-//!   the screen or scrubbing a timeline.
+//!   least `min_reversals + 1` fast, strictly alternating segments, the
+//!   entire path fits inside a `max_box_px` bounding box — i.e. shaking in
+//!   place, not sweeping across the screen or scrubbing a timeline.
+//!
+//! Raw input deltas are device counts (mickeys), independent of the Windows
+//! pointer-speed setting; defaults are sized for 800-1600 DPI mice.
 //!
 //! This module has no Win32 dependency and is exercised entirely by tests.
 
@@ -22,12 +25,57 @@ pub const BUCKET_MS: u64 = 10;
 /// Hard cap on buffered buckets (safety against odd timestamps).
 const MAX_BUCKETS: usize = 256;
 
+/// Result of feeding one delta to the detector. `Triggered` is the only
+/// outcome that pops the overlay; the other variants exist so `--debug` can
+/// say exactly which gate rejected the motion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PushOutcome {
+    /// Zero movement in this report.
+    Idle,
+    /// Post-trigger cooldown is still active.
+    Cooldown { remaining_ms: u64 },
+    /// Fewer than `needed` fast, alternating X swings in the trailing run.
+    NotEnoughSwings {
+        fast_swings: usize,
+        needed: usize,
+        box_w: f32,
+        box_h: f32,
+    },
+    /// Enough fast swings, but the path is too wide/tall to be "in place".
+    TooWide { box_w: f32, box_h: f32, max_box: f32 },
+    /// A shake completed on this delta.
+    Triggered,
+}
+
+impl PushOutcome {
+    /// Short stable tag for log throttling.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            PushOutcome::Idle => "idle",
+            PushOutcome::Cooldown { .. } => "cooldown",
+            PushOutcome::NotEnoughSwings { .. } => "not_enough_swings",
+            PushOutcome::TooWide { .. } => "too_wide",
+            PushOutcome::Triggered => "triggered",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Bucket {
     /// Timestamp of the first event in this bucket.
     t_ms: u64,
     dx: f32,
     dy: f32,
+}
+
+/// One run of consecutive same-direction X buckets.
+#[derive(Debug, Clone, Copy)]
+struct Seg {
+    dir: i8,
+    first: usize,
+    last: usize,
+    dist: f32,
+    fast: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +93,9 @@ struct Params {
 #[derive(Debug, Clone)]
 pub struct ShakeDetector {
     buckets: VecDeque<Bucket>,
+    /// Scratch buffer reused across evaluations (no per-event allocation
+    /// once warmed up).
+    segs: Vec<Seg>,
     params: Params,
     last_trigger_ms: Option<u64>,
 }
@@ -59,6 +110,7 @@ impl ShakeDetector {
     pub fn with_cooldown(sensitivity: &Sensitivity, cooldown_ms: u64) -> Self {
         Self {
             buckets: VecDeque::with_capacity(64),
+            segs: Vec::with_capacity(64),
             params: Params {
                 window_ms: sensitivity.window_ms.max(1) as u64,
                 min_velocity: sensitivity.min_velocity.max(1.0),
@@ -71,20 +123,29 @@ impl ShakeDetector {
         }
     }
 
-    /// Forget all buffered motion (called after a trigger and on config reload).
+    /// Forget all buffered motion (called after an animation and on reload).
     pub fn reset(&mut self) {
         self.buckets.clear();
+        self.segs.clear();
     }
 
     /// Clear buffered motion and cooldown (e.g. when the user pauses/resumes).
     pub fn reset_all(&mut self) {
         self.buckets.clear();
+        self.segs.clear();
         self.last_trigger_ms = None;
     }
 
     /// Feed one raw delta. Returns `true` if this delta completes an
     /// in-place shake. Zero deltas update nothing except pruning.
+    #[cfg(test)]
     pub fn push(&mut self, dx: f32, dy: f32, t_ms: u64) -> bool {
+        self.push_detailed(dx, dy, t_ms) == PushOutcome::Triggered
+    }
+
+    /// Like [`ShakeDetector::push`], but reports which gate rejected the
+    /// motion. Used by the `--debug` trace; cheap when logging is off.
+    pub fn push_detailed(&mut self, dx: f32, dy: f32, t_ms: u64) -> PushOutcome {
         // Drop buckets that fell out of the sliding window.
         let cutoff = t_ms.saturating_sub(self.params.window_ms);
         while let Some(front) = self.buckets.front() {
@@ -96,7 +157,7 @@ impl ShakeDetector {
         }
 
         if dx == 0.0 && dy == 0.0 {
-            return false;
+            return PushOutcome::Idle;
         }
 
         match self.buckets.back_mut() {
@@ -123,48 +184,36 @@ impl ShakeDetector {
         self.evaluate(t_ms)
     }
 
-    fn evaluate(&mut self, now_ms: u64) -> bool {
+    fn evaluate(&mut self, now_ms: u64) -> PushOutcome {
         if let Some(last) = self.last_trigger_ms {
-            if now_ms.saturating_sub(last) < self.params.cooldown_ms {
-                return false;
+            let elapsed = now_ms.saturating_sub(last);
+            if elapsed < self.params.cooldown_ms {
+                return PushOutcome::Cooldown {
+                    remaining_ms: self.params.cooldown_ms - elapsed,
+                };
             }
         }
 
         let n = self.buckets.len();
         let min_segments = self.params.min_reversals + 1;
-        if n < min_segments {
-            return false;
-        }
-
-        let p = &self.params;
 
         // Pass 1: cut the window into runs of consecutive same-direction
-        // X motion, ignoring buckets that move less than `min_step_px`.
-        struct Seg {
-            dir: i8,
-            first: usize,
-            last: usize,
-            dist: f32,
-            /// Mean horizontal speed of the segment clears `min_velocity`.
-            fast: bool,
-        }
-
-        let mut segs: Vec<Seg> = Vec::with_capacity(n);
+        // X motion, skipping buckets that move less than `min_step_px`
+        // (they also break a run, so a pause splits a swing).
+        self.segs.clear();
         for i in 0..n {
             let b = self.buckets[i];
             let ax = b.dx.abs();
-            if ax < p.min_step_px {
+            if ax < self.params.min_step_px {
                 continue;
             }
             let dir = if b.dx > 0.0 { 1i8 } else { -1i8 };
-            match segs.last_mut() {
-                // Only merge with the immediately preceding bucket, so a
-                // pause or an ignored bucket breaks the segment.
+            match self.segs.last_mut() {
                 Some(seg) if seg.dir == dir && seg.last + 1 == i => {
                     seg.last = i;
                     seg.dist += ax;
                 }
-                _ => segs.push(Seg {
+                _ => self.segs.push(Seg {
                     dir,
                     first: i,
                     last: i,
@@ -177,7 +226,9 @@ impl ShakeDetector {
         // Pass 2: mean speed of each segment = travel / elapsed time. The
         // trailing bucket is still open, so it is credited at least one
         // nominal bucket width.
-        for seg in segs.iter_mut() {
+        let seg_count = self.segs.len();
+        for k in 0..seg_count {
+            let seg = self.segs[k];
             let start_t = self.buckets[seg.first].t_ms;
             let end_t = if seg.last + 1 < n {
                 self.buckets[seg.last + 1].t_ms
@@ -185,43 +236,69 @@ impl ShakeDetector {
                 now_ms.max(start_t + BUCKET_MS)
             };
             let dur_ms = end_t.saturating_sub(start_t).max(BUCKET_MS) as f32;
-            seg.fast = seg.dist * 1000.0 / dur_ms >= p.min_velocity;
+            self.segs[k].fast = seg.dist * 1000.0 / dur_ms >= self.params.min_velocity;
         }
 
-        // The trailing run of fast segments must contain enough reversals.
-        let mut run_start = segs.len();
+        // The trailing run of fast segments must alternate in direction:
+        // walking backwards, a same-direction repeat (one swing split by a
+        // sub-threshold gap) ends the run and is NOT counted as a reversal.
+        let mut run_start = seg_count;
         let mut run_segments = 0usize;
-        for seg in segs.iter().rev() {
+        let mut last_dir: Option<i8> = None;
+        for k in (0..seg_count).rev() {
+            let seg = &self.segs[k];
             if !seg.fast {
                 break;
             }
-            run_start -= 1;
+            if let Some(d) = last_dir {
+                if seg.dir == d {
+                    break;
+                }
+            }
+            last_dir = Some(seg.dir);
+            run_start = k;
             run_segments += 1;
-        }
-        if run_segments < min_segments {
-            return false;
         }
 
         // Bounding box of the actual path across the trailing run.
-        let first_idx = segs[run_start].first;
-        let mut x = 0.0f32;
-        let mut y = 0.0f32;
-        let (mut min_x, mut max_x, mut min_y, mut max_y) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        for b in self.buckets.iter().skip(first_idx) {
-            x += b.dx;
-            y += b.dy;
-            min_x = min_x.min(x);
-            max_x = max_x.max(x);
-            min_y = min_y.min(y);
-            max_y = max_y.max(y);
+        let (mut box_w, mut box_h) = (0.0f32, 0.0f32);
+        if run_segments > 0 {
+            let first_idx = self.segs[run_start].first;
+            let mut x = 0.0f32;
+            let mut y = 0.0f32;
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for b in self.buckets.iter().skip(first_idx) {
+                x += b.dx;
+                y += b.dy;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+            box_w = max_x - min_x;
+            box_h = max_y - min_y;
         }
-        if (max_x - min_x) > p.max_box_px || (max_y - min_y) > p.max_box_px {
-            return false;
+
+        if run_segments < min_segments {
+            return PushOutcome::NotEnoughSwings {
+                fast_swings: run_segments,
+                needed: min_segments,
+                box_w,
+                box_h,
+            };
+        }
+        if box_w > self.params.max_box_px || box_h > self.params.max_box_px {
+            return PushOutcome::TooWide {
+                box_w,
+                box_h,
+                max_box: self.params.max_box_px,
+            };
         }
 
         self.last_trigger_ms = Some(now_ms);
         self.buckets.clear();
-        true
+        self.segs.clear();
+        PushOutcome::Triggered
     }
 }
 
@@ -236,7 +313,12 @@ mod tests {
 
     /// Feeds events every `step_ms` and returns the index of the first event
     /// that triggered, if any.
-    fn feed(det: &mut ShakeDetector, deltas: &[(f32, f32)], step_ms: u64, start_ms: u64) -> Option<usize> {
+    fn feed(
+        det: &mut ShakeDetector,
+        deltas: &[(f32, f32)],
+        step_ms: u64,
+        start_ms: u64,
+    ) -> Option<usize> {
         let mut triggered = None;
         for (i, &(dx, dy)) in deltas.iter().enumerate() {
             let t = start_ms + i as u64 * step_ms;
@@ -253,6 +335,97 @@ mod tests {
             .collect()
     }
 
+    /// Simulate a hand wiggling the mouse sideways: x(t) = A * sin(2*pi*f*t)
+    /// in raw mouse counts, sampled every `poll_ms` (1 ms = 1000 Hz, 8 ms =
+    /// 125 Hz) and rounded to integer counts like real raw input. Returns
+    /// the first trigger time (ms), if any.
+    fn realistic_wiggle(
+        amplitude: f32,
+        freq_hz: f32,
+        poll_ms: u64,
+        duration_ms: u64,
+    ) -> Option<u64> {
+        let mut det = default_detector();
+        let t0 = 10_000u64;
+        let mut prev = 0i64;
+        let mut t = 0u64;
+        while t <= duration_ms {
+            let phase = 2.0 * std::f32::consts::PI * freq_hz * t as f32 / 1000.0;
+            let x = (amplitude * phase.sin()).round() as i64;
+            let dx = (x - prev) as f32;
+            prev = x;
+            if det.push(dx, 0.0, t0 + t) {
+                return Some(t);
+            }
+            t += poll_ms;
+        }
+        None
+    }
+
+    // ---- realistic hand wiggles (default thresholds) -------------------
+
+    #[test]
+    fn realistic_wiggle_at_800_dpi_triggers() {
+        // 800 DPI: 1 count = 1/800 in. These amplitudes are ~4-7 mm p-p.
+        for (amp, freq, poll) in [
+            (70.0, 3.5, 8),   // quick small wiggle, 125 Hz mouse
+            (70.0, 3.5, 1),   // same at 1000 Hz
+            (60.0, 3.5, 1),   // gentler, 1000 Hz
+            (110.0, 3.0, 8),  // relaxed 3 Hz wiggle, 125 Hz
+            (150.0, 3.0, 4),  // wider wiggle, 250 Hz
+        ] {
+            let at = realistic_wiggle(amp, freq, poll, 1_500);
+            assert!(
+                at.is_some(),
+                "800 DPI wiggle amp={amp} freq={freq} poll={poll}ms must trigger"
+            );
+            let at = at.unwrap();
+            assert!(at <= 1_100, "triggered too late ({at} ms) for amp={amp} freq={freq}");
+        }
+    }
+
+    #[test]
+    fn realistic_wiggle_at_1600_dpi_triggers() {
+        // 1600 DPI: amplitudes cover ~5-14 mm peak-to-peak hand movement.
+        for (amp, freq, poll) in [
+            (150.0, 3.0, 2),  // 500 Hz
+            (150.0, 3.5, 8),  // 125 Hz
+            (100.0, 4.0, 4),  // small fast wiggle
+            (300.0, 3.5, 8),  // typical wiggle, 125 Hz
+            (450.0, 3.0, 1),  // wide 3 Hz wiggle (14 mm p-p), 1000 Hz
+        ] {
+            let at = realistic_wiggle(amp, freq, poll, 1_500);
+            assert!(
+                at.is_some(),
+                "1600 DPI wiggle amp={amp} freq={freq} poll={poll}ms must trigger"
+            );
+            let at = at.unwrap();
+            assert!(at <= 1_100, "triggered too late ({at} ms) for amp={amp} freq={freq}");
+        }
+    }
+
+    #[test]
+    fn slow_gentle_wiggle_below_velocity_does_not_trigger() {
+        // Same shape as a real wiggle but slow: 4*A*f = 4*30*2.2 = 264 counts/s.
+        assert_eq!(realistic_wiggle(30.0, 2.2, 1, 3_000), None);
+        assert_eq!(realistic_wiggle(50.0, 1.5, 8, 3_000), None);
+    }
+
+    #[test]
+    fn wiggle_too_slow_for_the_window_does_not_trigger() {
+        // 1.8 Hz is fast enough per swing (~860 counts/s) but five swings
+        // take ~1.4 s, far beyond the 750 ms window.
+        assert_eq!(realistic_wiggle(120.0, 1.8, 1, 3_000), None);
+    }
+
+    #[test]
+    fn wiggle_wider_than_the_box_does_not_trigger() {
+        // +/-700 counts = 1400 counts peak-to-peak > 1200 box ("not in place").
+        assert_eq!(realistic_wiggle(700.0, 3.0, 1, 1_500), None);
+    }
+
+    // ---- original gesture shapes ----------------------------------------
+
     #[test]
     fn in_place_rapid_shake_triggers() {
         let mut det = default_detector();
@@ -267,7 +440,7 @@ mod tests {
 
     #[test]
     fn shake_bucketed_at_1000hz_polling_still_triggers() {
-        // 1 kHz mouse: ~1.1 px per 1 ms event; shaking +/-35 px every ~36 ms.
+        // 1 kHz mouse: ~1.25 px per 1 ms event; shaking +/-50 px every 40 ms.
         // Per-event deltas are tiny, so this only works if the detector
         // aggregates into buckets before applying thresholds.
         let mut det = default_detector();
@@ -300,10 +473,12 @@ mod tests {
     #[test]
     fn slow_circles_do_not_trigger() {
         let mut det = default_detector();
-        // Radius 40 px, full circle every ~0.39 s: ~640 px/s per axis,
-        // each 10 ms delta ~6.4 px (> min_step_px) but below min_velocity.
-        let r = 40.0f32;
-        let dtheta = 0.16f32;
+        // Radius 50 counts, dtheta 0.08 rad per 10 ms => omega = 8 rad/s,
+        // ~400 counts/s per axis (~1.27 revolutions per second). Each bucket
+        // can exceed min_step_px near the middle of a half turn, but a
+        // segment never reaches the 600 counts/s mean-velocity gate.
+        let r = 50.0f32;
+        let dtheta = 0.08f32;
         let mut seq = Vec::new();
         for k in 0..400 {
             let a0 = k as f32 * dtheta;
@@ -334,9 +509,9 @@ mod tests {
     #[test]
     fn wide_fast_scrub_across_screen_does_not_trigger() {
         // Fast back-and-forth like scrubbing a timeline: reversals and
-        // velocity are fine, but the 150 px bounding box is not "in place".
+        // velocity are fine, but the 1300 px bounding box is not "in place".
         let mut det = default_detector();
-        let seq = alternating_x(30, 150.0);
+        let seq = alternating_x(30, 1300.0);
         assert_eq!(feed(&mut det, &seq, 16, 0), None);
     }
 
@@ -352,6 +527,23 @@ mod tests {
         let seq = alternating_x(5, 14.0);
         // 5th event lands 60 ms in; cooldown is irrelevant on first trigger.
         assert!(feed(&mut det, &seq, 12, 0).is_some());
+    }
+
+    #[test]
+    fn same_direction_segments_split_by_gaps_do_not_count_as_reversals() {
+        // +/-14 px swings at 12 ms, with sub-threshold (0.5 px) buckets
+        // splitting same-direction swings in two. There are only 2 real
+        // reversals, so this must NOT trigger even though 5 fast segments
+        // exist in the trailing run.
+        let mut det = default_detector();
+        let deltas = [14.0f32, 0.5, 14.0, -14.0, 0.5, -14.0, 14.0];
+        let seq: Vec<(f32, f32)> = deltas.iter().map(|&dx| (dx, 0.0)).collect();
+        assert_eq!(feed(&mut det, &seq, 12, 0), None);
+
+        // Control: the same motion without the gaps really is a shake.
+        let mut det = default_detector();
+        let clean = alternating_x(5, 14.0);
+        assert!(feed(&mut det, &clean, 12, 0).is_some());
     }
 
     #[test]
@@ -401,15 +593,16 @@ mod tests {
 
     #[test]
     fn gaps_in_motion_break_the_shake() {
+        // 2 swings, 900 ms pause (> 750 ms window), 3 more swings: the
+        // second burst alone has only 4 segments and the first has aged out.
         let mut det = default_detector();
-        // 2 swings, 500 ms pause, 2 more swings: never 5 within 350 ms.
         let mut t = 0u64;
         for i in 0..2 {
             det.push(if i % 2 == 0 { 14.0 } else { -14.0 }, 0.0, t);
             t += 12;
         }
-        t += 500;
-        for i in 0..2 {
+        t += 900;
+        for i in 0..3 {
             assert!(!det.push(if i % 2 == 0 { 14.0 } else { -14.0 }, 0.0, t));
             t += 12;
         }
@@ -421,5 +614,60 @@ mod tests {
         // 1 px back-and-forth jitter at 12 ms: below min_step_px and velocity.
         let seq = alternating_x(60, 1.0);
         assert_eq!(feed(&mut det, &seq, 12, 0), None);
+    }
+
+    // ---- diagnostics outcomes -------------------------------------------
+
+    #[test]
+    fn outcomes_explain_each_rejection_and_trigger() {
+        let mut det = default_detector();
+        assert_eq!(det.push_detailed(0.0, 0.0, 1_000), PushOutcome::Idle);
+
+        // Two fast swings: not enough reversals yet.
+        let first = det.push_detailed(14.0, 0.0, 1_000);
+        assert_eq!(first.kind(), "not_enough_swings");
+        let second = det.push_detailed(-14.0, 0.0, 1_012);
+        match second {
+            PushOutcome::NotEnoughSwings {
+                fast_swings,
+                needed,
+                ..
+            } => {
+                assert_eq!(fast_swings, 2);
+                assert_eq!(needed, 5);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Complete the shake: swings 3, 4, 5.
+        assert_eq!(det.push_detailed(14.0, 0.0, 1_024).kind(), "not_enough_swings");
+        assert_eq!(det.push_detailed(-14.0, 0.0, 1_036).kind(), "not_enough_swings");
+        assert_eq!(det.push_detailed(14.0, 0.0, 1_048), PushOutcome::Triggered);
+
+        // Immediately after: cooldown.
+        match det.push_detailed(14.0, 0.0, 1_060) {
+            PushOutcome::Cooldown { remaining_ms } => assert_eq!(remaining_ms, 338),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Wide scrub: enough fast swings, but the box gate rejects it.
+        let mut det = default_detector();
+        let mut last = PushOutcome::Idle;
+        for i in 0..5 {
+            let dx = if i % 2 == 0 { 1300.0 } else { -1300.0 };
+            last = det.push_detailed(dx, 0.0, i as u64 * 16);
+        }
+        match last {
+            PushOutcome::TooWide {
+                box_w,
+                box_h,
+                max_box,
+            } => {
+                assert!((box_w - 1300.0).abs() < 0.01, "box_w={box_w}");
+                assert_eq!(box_h, 0.0);
+                assert_eq!(max_box, 1200.0);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

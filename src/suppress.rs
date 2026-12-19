@@ -1,8 +1,13 @@
 //! Automatic trigger suppression.
 //!
-//! Before showing the overlay we ask Windows whether it is a bad moment
-//! (busy / D3D full-screen game / presentation mode) and compare the
-//! foreground process name against `config.ignore_apps`.
+//! Before showing the overlay we ask Windows whether a D3D full-screen game
+//! or presentation mode is active (`SHQueryUserNotificationState`) and
+//! compare the foreground process name against `config.ignore_apps`.
+//!
+//! Only `QUNS_RUNNING_D3D_FULL_SCREEN` and `QUNS_PRESENTATION_MODE` suppress.
+//! `QUNS_BUSY` is deliberately NOT blocked: Windows 10/11 report it during
+//! ordinary desktop / borderless-window use and whenever Focus Assist (Do
+//! Not Disturb) is on, which silently suppressed nearly every real shake.
 //!
 //! Read-only: nothing here changes system or application state.
 
@@ -14,7 +19,8 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHQueryUserNotificationState, QUNS_ACCEPTS_NOTIFICATIONS, QUNS_APP, QUNS_BUSY, QUNS_NOT_PRESENT,
+    QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -27,40 +33,85 @@ pub enum SuppressReason {
     IgnoredApp(String),
 }
 
-/// Returns `Some(reason)` when the pop must be suppressed right now.
-pub fn check(ignore_apps: &[String]) -> Option<SuppressReason> {
-    if let Some(state) = blocked_notification_state() {
-        return Some(SuppressReason::UserNotificationState(state));
-    }
-    let fg = foreground_process_name()?;
-    if is_ignored_app(&fg, ignore_apps) {
-        return Some(SuppressReason::IgnoredApp(fg));
-    }
-    None
+/// Everything the suppression check observed, for the `--debug` trace.
+#[derive(Debug, Clone)]
+pub struct SuppressReport {
+    /// `HRESULT` returned by `SHQueryUserNotificationState` (negative on failure).
+    pub state_hr: i32,
+    /// Notification state when the query succeeded.
+    pub state: Option<i32>,
+    /// Executable leaf name of the foreground window, when readable.
+    pub foreground: Option<String>,
+    /// `Some` when the pop must be suppressed right now.
+    pub reason: Option<SuppressReason>,
 }
 
-/// `QUNS_BUSY`, `QUNS_RUNNING_D3D_FULL_SCREEN` and `QUNS_PRESENTATION_MODE`
-/// suppress the pop. `QUNS_ACCEPTS_NOTIFICATIONS` (normal desktop) and
-/// `QUNS_QUIET_TIME` do not.
-pub fn is_blocked_notification_state(state: i32) -> bool {
-    matches!(
-        state,
-        QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
-    )
-}
-
-/// Ask the shell for the current user notification state. Any failure to
-/// query is treated as "not blocked" — never suppress on error.
-pub fn blocked_notification_state() -> Option<i32> {
+/// The single suppression decision point used by the main loop. Returns
+/// every observed value so the `--debug` trace can show why a trigger was
+/// allowed or blocked (`reason.is_some()` means suppress).
+pub fn inspect(ignore_apps: &[String]) -> SuppressReport {
     let mut state: i32 = 0;
     let hr = unsafe { SHQueryUserNotificationState(&mut state) };
-    if hr < 0 {
-        return None;
+    let state = if hr >= 0 { Some(state) } else { None };
+
+    let state_reason = state
+        .filter(|&s| is_blocked_notification_state(s))
+        .map(SuppressReason::UserNotificationState);
+
+    let foreground = foreground_process_name();
+    let app_reason = foreground
+        .as_deref()
+        .filter(|fg| is_ignored_app(fg, ignore_apps))
+        .map(|fg| SuppressReason::IgnoredApp(fg.to_string()));
+
+    SuppressReport {
+        state_hr: hr,
+        state,
+        foreground,
+        reason: state_reason.or(app_reason),
     }
-    if is_blocked_notification_state(state) {
-        Some(state)
-    } else {
-        None
+}
+
+impl SuppressReport {
+    /// One-line human-readable summary for the debug log.
+    pub fn describe(&self) -> String {
+        let state = match self.state {
+            Some(s) => format!("{} ({})", s, quns_name(s)),
+            None => format!("query-failed hr=0x{:08X}", self.state_hr as u32),
+        };
+        let fg = self.foreground.as_deref().unwrap_or("<unknown>");
+        let verdict = match &self.reason {
+            Some(SuppressReason::UserNotificationState(s)) => {
+                format!("SUPPRESSED notification-state={} ({})", s, quns_name(*s))
+            }
+            Some(SuppressReason::IgnoredApp(app)) => {
+                format!("SUPPRESSED ignore_apps matched {app}")
+            }
+            None => "allowed".to_string(),
+        };
+        format!("state={state} foreground={fg} -> {verdict}")
+    }
+}
+
+/// Only `QUNS_RUNNING_D3D_FULL_SCREEN` and `QUNS_PRESENTATION_MODE` block.
+///
+/// `QUNS_ACCEPTS_NOTIFICATIONS` (normal desktop), `QUNS_QUIET_TIME`,
+/// `QUNS_APP`, `QUNS_NOT_PRESENT` and especially `QUNS_BUSY` do NOT.
+pub fn is_blocked_notification_state(state: i32) -> bool {
+    matches!(state, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
+}
+
+/// Human-readable name for a `QUERY_USER_NOTIFICATION_STATE` value.
+pub fn quns_name(state: i32) -> &'static str {
+    match state {
+        QUNS_NOT_PRESENT => "QUNS_NOT_PRESENT",
+        QUNS_BUSY => "QUNS_BUSY",
+        QUNS_RUNNING_D3D_FULL_SCREEN => "QUNS_RUNNING_D3D_FULL_SCREEN",
+        QUNS_PRESENTATION_MODE => "QUNS_PRESENTATION_MODE",
+        QUNS_ACCEPTS_NOTIFICATIONS => "QUNS_ACCEPTS_NOTIFICATIONS",
+        QUNS_QUIET_TIME => "QUNS_QUIET_TIME",
+        QUNS_APP => "QUNS_APP",
+        _ => "QUNS_UNKNOWN",
     }
 }
 
@@ -107,21 +158,68 @@ pub fn leaf_name(path: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::UI::Shell::{
-        QUNS_ACCEPTS_NOTIFICATIONS, QUNS_NOT_PRESENT, QUNS_QUIET_TIME,
-    };
 
     #[test]
-    fn blocked_states_are_exactly_busy_d3d_and_presentation() {
-        assert!(is_blocked_notification_state(QUNS_BUSY));
+    fn blocked_states_are_only_d3d_full_screen_and_presentation_mode() {
         assert!(is_blocked_notification_state(QUNS_RUNNING_D3D_FULL_SCREEN));
         assert!(is_blocked_notification_state(QUNS_PRESENTATION_MODE));
 
+        // QUNS_BUSY is reported during ordinary Windows 11 desktop/borderless
+        // use (and with Focus Assist), so it must never suppress the pop.
+        assert!(
+            !is_blocked_notification_state(QUNS_BUSY),
+            "QUNS_BUSY must not suppress the pop"
+        );
         assert!(!is_blocked_notification_state(QUNS_ACCEPTS_NOTIFICATIONS));
         assert!(!is_blocked_notification_state(QUNS_QUIET_TIME));
         assert!(!is_blocked_notification_state(QUNS_NOT_PRESENT));
+        assert!(!is_blocked_notification_state(QUNS_APP));
         assert!(!is_blocked_notification_state(0));
         assert!(!is_blocked_notification_state(-1));
+    }
+
+    #[test]
+    fn quns_names_cover_all_known_states() {
+        assert_eq!(quns_name(QUNS_NOT_PRESENT), "QUNS_NOT_PRESENT");
+        assert_eq!(quns_name(QUNS_BUSY), "QUNS_BUSY");
+        assert_eq!(
+            quns_name(QUNS_RUNNING_D3D_FULL_SCREEN),
+            "QUNS_RUNNING_D3D_FULL_SCREEN"
+        );
+        assert_eq!(quns_name(QUNS_PRESENTATION_MODE), "QUNS_PRESENTATION_MODE");
+        assert_eq!(
+            quns_name(QUNS_ACCEPTS_NOTIFICATIONS),
+            "QUNS_ACCEPTS_NOTIFICATIONS"
+        );
+        assert_eq!(quns_name(QUNS_QUIET_TIME), "QUNS_QUIET_TIME");
+        assert_eq!(quns_name(QUNS_APP), "QUNS_APP");
+        assert_eq!(quns_name(999), "QUNS_UNKNOWN");
+    }
+
+    #[test]
+    fn report_describe_reports_busy_as_allowed() {
+        let report = SuppressReport {
+            state_hr: 0,
+            state: Some(QUNS_BUSY),
+            foreground: Some("explorer.exe".into()),
+            reason: None,
+        };
+        let text = report.describe();
+        assert!(text.contains("QUNS_BUSY"), "{text}");
+        assert!(text.contains("explorer.exe"), "{text}");
+        assert!(text.contains("allowed"), "{text}");
+
+        let report = SuppressReport {
+            state_hr: 0,
+            state: Some(QUNS_RUNNING_D3D_FULL_SCREEN),
+            foreground: Some("game.exe".into()),
+            reason: Some(SuppressReason::UserNotificationState(
+                QUNS_RUNNING_D3D_FULL_SCREEN,
+            )),
+        };
+        let text = report.describe();
+        assert!(text.contains("SUPPRESSED"), "{text}");
+        assert!(text.contains("QUNS_RUNNING_D3D_FULL_SCREEN"), "{text}");
     }
 
     #[test]
@@ -130,7 +228,10 @@ mod tests {
             leaf_name(r"C:\Program Files\Adobe\Adobe Premiere Pro.exe"),
             "Adobe Premiere Pro.exe"
         );
-        assert_eq!(leaf_name(r"C:\Riot Games\VALORANT\VALORANT-Win64-Shipping.exe"), "VALORANT-Win64-Shipping.exe");
+        assert_eq!(
+            leaf_name(r"C:\Riot Games\VALORANT\VALORANT-Win64-Shipping.exe"),
+            "VALORANT-Win64-Shipping.exe"
+        );
         assert_eq!(leaf_name("notepad.exe"), "notepad.exe");
         assert_eq!(leaf_name("/usr/bin/tool"), "tool");
         assert_eq!(leaf_name(""), "");

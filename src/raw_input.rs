@@ -2,12 +2,16 @@
 //!
 //! A hidden message-only window (`HWND_MESSAGE`) registers for mouse raw
 //! input with `RIDEV_INPUTSINK`, so `WM_INPUT` arrives even when another app
-//! is in the foreground. The message loop hands each `WM_INPUT` straight to
-//! [`handle_raw_message`], which parses the `RAWMOUSE` delta and queues it;
-//! nothing is polled and no global hook (`WH_MOUSE_LL`) is installed.
+//! is in the foreground (this exact pattern is shown in Microsoft's
+//! "Using Raw Input" documentation). The message loop hands each `WM_INPUT`
+//! straight to [`handle_raw_message`], which parses the `RAWMOUSE` delta and
+//! queues it; nothing is polled and no global hook (`WH_MOUSE_LL`) is
+//! installed.
 //!
 //! Idle cost: one hidden window, zero allocations per event (an aligned
-//! 128-byte stack buffer covers every real `RAWINPUT` packet).
+//! 128-byte stack buffer covers every real `RAWINPUT` packet). With
+//! `--debug`, every raw delta and every failure code is written to the
+//! debug trace.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -16,15 +20,20 @@ use std::io;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::{
-    GetRawInputData, RegisterRawInputDevices, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK,
-    RID_INPUT, RIM_TYPEMOUSE, MOUSE_MOVE_ABSOLUTE,
+    GetRawInputData, RegisterRawInputDevices, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    MOUSE_MOVE_ABSOLUTE, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, HWND_MESSAGE, WM_INPUT, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, HWND_MESSAGE, WM_INPUT,
+    WNDCLASSW,
 };
+
+use crate::dlog;
 
 const CLASS_NAME: &str = "CursorPopRawInputSink";
 /// Plenty for real devices; pathological overflow simply drops the oldest.
@@ -62,8 +71,12 @@ impl RawInputSink {
                 lpszClassName: class_name.as_ptr(),
                 ..zeroed()
             };
-            // 0 is acceptable here if the class already exists in this process.
-            RegisterClassW(&wc);
+            if RegisterClassW(&wc) == 0 {
+                let err = GetLastError();
+                if err != ERROR_CLASS_ALREADY_EXISTS {
+                    dlog!("raw: RegisterClassW failed err={err}");
+                }
+            }
 
             let title = wide("CursorPop Raw Input Sink");
             let hwnd = CreateWindowExW(
@@ -81,7 +94,9 @@ impl RawInputSink {
                 null(),
             );
             if hwnd.is_null() {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                dlog!("raw: CreateWindowExW(HWND_MESSAGE) failed: {err}");
+                return Err(err);
             }
 
             let rid = RAWINPUTDEVICE {
@@ -92,9 +107,17 @@ impl RawInputSink {
             };
             if RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
                 let err = io::Error::last_os_error();
+                dlog!(
+                    "raw: RegisterRawInputDevices FAILED (RIDEV_INPUTSINK, page 1 usage 2): {err} (code {:?})",
+                    err.raw_os_error()
+                );
                 DestroyWindow(hwnd);
                 return Err(err);
             }
+            dlog!(
+                "raw: registered mouse usage page=0x01 usage=0x02 flags=RIDEV_INPUTSINK target hwnd=0x{:X} (HWND_MESSAGE)",
+                hwnd as usize
+            );
 
             Ok(Self { hwnd })
         }
@@ -116,7 +139,8 @@ impl Drop for RawInputSink {
 }
 
 /// Window proc for the sink. The main loop normally intercepts `WM_INPUT`
-/// itself for the lowest possible latency; this is the fallback path.
+/// itself for the lowest possible latency; this is the fallback path (for
+/// example if a modal menu's message loop dispatched the message).
 unsafe extern "system" fn sink_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -131,22 +155,42 @@ unsafe extern "system" fn sink_wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+/// True when a `RAWMOUSE.usFlags` value describes relative motion.
+///
+/// `MOUSE_MOVE_RELATIVE` is defined as `0`, so a relative mouse reports
+/// `usFlags == 0` (optionally with `MOUSE_VIRTUAL_DESKTOP`). The flag test
+/// that matters is therefore the absence of `MOUSE_MOVE_ABSOLUTE`; absolute
+/// reports (tablets, Remote Desktop, touch injection) carry no usable
+/// velocity and are skipped.
+#[inline]
+pub fn is_relative_mouse(flags: u16) -> bool {
+    (flags & MOUSE_MOVE_ABSOLUTE) == 0
+}
+
 /// Parse a `WM_INPUT` message (`lparam` is an `HRAWINPUT`) and queue the
 /// mouse delta. Non-mouse, absolute (tablet / RDP) and empty reports are
-/// ignored. `t_ms` is the event timestamp to associate with the delta.
+/// ignored (and logged under `--debug`). `t_ms` is the event timestamp to
+/// associate with the delta.
 ///
 /// # Safety
 /// `lparam` must be the `lparam` of a genuine `WM_INPUT` message.
 pub unsafe fn handle_raw_message(lparam: LPARAM, t_ms: u64) {
     let hraw = lparam as *mut c_void;
     if hraw.is_null() {
+        dlog!("raw: WM_INPUT with null lparam ignored");
         return;
     }
 
+    // `cbSizeHeader` must be `sizeof(RAWINPUTHEADER)` (24 bytes on x64);
+    // GetRawInputData uses it to locate the union that follows the header.
     let header_size = size_of::<RAWINPUTHEADER>() as u32;
     let mut size: u32 = 0;
     let probe = GetRawInputData(hraw, RID_INPUT, null_mut(), &mut size, header_size);
     if probe == u32::MAX || size == 0 {
+        let err = GetLastError();
+        dlog!(
+            "raw: GetRawInputData size probe failed: ret={probe:#x} size={size} GetLastError={err} cbSizeHeader={header_size}"
+        );
         return;
     }
 
@@ -167,23 +211,44 @@ pub unsafe fn handle_raw_message(lparam: LPARAM, t_ms: u64) {
 
     let read = GetRawInputData(hraw, RID_INPUT, ptr as *mut c_void, &mut size, header_size);
     if read == u32::MAX || (read as usize) < size_of::<RAWINPUT>() {
+        let err = GetLastError();
+        dlog!(
+            "raw: GetRawInputData failed: ret={read:#x} size={size} need>={} GetLastError={err} cbSizeHeader={header_size}",
+            size_of::<RAWINPUT>()
+        );
         return;
     }
 
     let raw = &*(ptr as *const RAWINPUT);
     if raw.header.dwType != RIM_TYPEMOUSE {
+        dlog!("raw: skip non-mouse report dwType={} size={size}", raw.header.dwType);
         return;
     }
     let mouse = raw.data.mouse;
-    // Absolute coordinates come from tablets / Remote Desktop and carry no
-    // meaningful velocity; legacy relative fields are the only useful signal.
-    if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0 {
+    if !is_relative_mouse(mouse.usFlags) {
+        dlog!(
+            "raw: skip absolute mouse report usFlags=0x{:x} lLastX={} lLastY={}",
+            mouse.usFlags,
+            mouse.lLastX,
+            mouse.lLastY
+        );
         return;
     }
     if mouse.lLastX == 0 && mouse.lLastY == 0 {
+        dlog!(
+            "raw: zero-delta mouse report usFlags=0x{:x} (button-only / discarded)",
+            mouse.usFlags
+        );
         return;
     }
 
+    dlog!(
+        "raw: delta dx={} dy={} usFlags=0x{:x} (relative) t_ms={}",
+        mouse.lLastX,
+        mouse.lLastY,
+        mouse.usFlags,
+        t_ms
+    );
     push(MouseDelta {
         dx: mouse.lLastX,
         dy: mouse.lLastY,
@@ -225,6 +290,31 @@ fn wide(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::Input::{MOUSE_MOVE_RELATIVE, MOUSE_VIRTUAL_DESKTOP};
+
+    #[test]
+    fn relative_flag_handling_accepts_relative_and_rejects_absolute() {
+        // MOUSE_MOVE_RELATIVE is 0; most mice report exactly 0.
+        assert_eq!(MOUSE_MOVE_RELATIVE, 0);
+        assert!(is_relative_mouse(MOUSE_MOVE_RELATIVE));
+        // Remote Desktop / some virtual mice set MOUSE_VIRTUAL_DESKTOP too.
+        assert!(is_relative_mouse(MOUSE_VIRTUAL_DESKTOP));
+        // Tablets, RDP absolute mode and touch injection set ABSOLUTE.
+        assert!(!is_relative_mouse(MOUSE_MOVE_ABSOLUTE));
+        assert!(!is_relative_mouse(MOUSE_MOVE_ABSOLUTE | MOUSE_VIRTUAL_DESKTOP));
+    }
+
+    #[test]
+    fn rawinput_header_and_buffer_assumptions_hold() {
+        // cbSizeHeader contract and the zero-allocation stack buffer.
+        assert_eq!(size_of::<RAWINPUTHEADER>(), 24);
+        assert_eq!(size_of::<RAWINPUT>(), 48);
+        assert!(size_of::<RAWINPUT>() <= 128);
+        // RAWINPUT must be 8-byte aligned for the pointer cast in
+        // handle_raw_message; [u64; 16] provides that.
+        assert_eq!(std::mem::align_of::<RAWINPUT>(), 8);
+        assert_eq!(std::mem::align_of::<[u64; 16]>(), 8);
+    }
 
     #[test]
     fn drain_preserves_order_and_empties_queue() {

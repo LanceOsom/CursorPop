@@ -13,14 +13,31 @@ use std::path::{Path, PathBuf};
 pub const APP_DIR_NAME: &str = "CursorPop";
 pub const CONFIG_FILE_NAME: &str = "config.toml";
 
+/// Schema version written to (and expected in) `config.toml`.
+///
+/// * v1 (no `config_version` key): shipped thresholds that were too strict
+///   for real hands (350 ms window, 900 px/s, 6 px step, 120 px box).
+/// * v2: thresholds sized for realistic 800-1600 DPI wiggles.
+pub const CONFIG_VERSION: u32 = 2;
+
 pub const DEFAULT_MAX_SCALE: f32 = 3.5;
 pub const DEFAULT_HOLD_MS: u32 = 450;
+
+/// v1 sensitivity defaults, kept only so old config files can be migrated.
+const V1_WINDOW_MS: u32 = 350;
+const V1_MIN_VELOCITY: f32 = 900.0;
+const V1_MIN_STEP_PX: f32 = 6.0;
+const V1_MIN_REVERSALS: u32 = 4;
+const V1_MAX_BOX_PX: f32 = 120.0;
 
 /// User-tunable settings. Unknown keys are ignored so forward-compatible
 /// configs do not break older builds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// File schema version. Absent in v1 files, which triggers the one-time
+    /// sensitivity-default migration in [`parse`].
+    pub config_version: Option<u32>,
     /// Master switch. Toggled in memory by the tray "Pause / Resume" item.
     pub enabled: bool,
     /// Cursor size multiplier at the peak of the animation (1.0 = unchanged).
@@ -36,6 +53,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            config_version: Some(CONFIG_VERSION),
             enabled: true,
             max_scale: DEFAULT_MAX_SCALE,
             hold_ms: DEFAULT_HOLD_MS,
@@ -52,26 +70,43 @@ impl Default for Config {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sensitivity {
-    /// Sliding window (`~350 ms`) in which reversals must happen.
+    /// Sliding window in which the reversals must happen (ms).
+    ///
+    /// 750 ms fits a 3 Hz wiggle (5 swings) with room to spare; the old
+    /// 350 ms demanded ~6+ Hz and rejected normal hand wiggles.
     pub window_ms: u32,
-    /// Minimum horizontal speed in raw pixels per second.
+    /// Minimum mean horizontal speed of a swing in raw mouse counts/sec.
+    ///
+    /// Raw input is in device counts (mickeys), not DPI-scaled pixels. A
+    /// relaxed ±0.5 cm wiggle at 3-4 Hz averages roughly 600-2000 counts/s
+    /// at 800-1600 DPI, so 900 rejected gentle shakes; 600 accepts them
+    /// while still ignoring slow deliberate movement (raw input is not
+    /// affected by the Windows pointer-speed setting).
     pub min_velocity: f32,
-    /// Minimum horizontal travel per sample bucket (filters jitter).
+    /// Minimum horizontal travel per 10 ms bucket (counts); filters jitter.
+    ///
+    /// Kept well below `min_velocity * 10 ms` (6 counts at 600 counts/s) so
+    /// a genuine swing is never split by one slow bucket.
     pub min_step_px: f32,
-    /// Number of direction reversals required (5 segments = 4 reversals).
+    /// Number of X-axis direction reversals required (5 segments = 4 reversals).
     pub min_reversals: u32,
-    /// Maximum width/height of the path bounding box ("in place", not a sweep).
+    /// Maximum width/height of the path bounding box, in raw counts, that
+    /// still counts as "in place".
+    ///
+    /// 1200 counts is ~1.9 cm peak-to-peak at 1600 DPI and ~3.8 cm at
+    /// 800 DPI — enough for a real hand wiggle, while a sweep or a wide
+    /// timeline scrub is far larger.
     pub max_box_px: f32,
 }
 
 impl Default for Sensitivity {
     fn default() -> Self {
         Self {
-            window_ms: 350,
-            min_velocity: 900.0,
-            min_step_px: 6.0,
+            window_ms: 750,
+            min_velocity: 600.0,
+            min_step_px: 3.0,
             min_reversals: 4,
-            max_box_px: 120.0,
+            max_box_px: 1200.0,
         }
     }
 }
@@ -123,14 +158,68 @@ pub fn default_path() -> PathBuf {
     }
 }
 
-/// Parse a config from TOML text and sanitize it.
-pub fn parse(text: &str) -> Result<Config, toml::de::Error> {
-    let mut cfg: Config = toml::from_str(text)?;
-    cfg.sanitize();
-    Ok(cfg)
+/// Minimal view used to tell a v1 file (no `config_version` key) from a
+/// current one. Missing keys resolve to `None` here.
+#[derive(Deserialize, Default)]
+struct VersionProbe {
+    #[serde(default)]
+    config_version: Option<u32>,
 }
 
-/// Load an existing config file. Never creates or modifies the file.
+/// Upgrade a v1 sensitivity block to the v2 defaults. Only fields still
+/// holding the exact v1 default are upgraded; anything the user customized
+/// is preserved. Returns `true` if any value changed.
+fn migrate_v1_sensitivity(s: &mut Sensitivity) -> bool {
+    let d = Sensitivity::default();
+    let mut changed = false;
+
+    if s.window_ms == V1_WINDOW_MS && s.window_ms != d.window_ms {
+        s.window_ms = d.window_ms;
+        changed = true;
+    }
+    if s.min_velocity == V1_MIN_VELOCITY && s.min_velocity != d.min_velocity {
+        s.min_velocity = d.min_velocity;
+        changed = true;
+    }
+    if s.min_step_px == V1_MIN_STEP_PX && s.min_step_px != d.min_step_px {
+        s.min_step_px = d.min_step_px;
+        changed = true;
+    }
+    if s.min_reversals == V1_MIN_REVERSALS && s.min_reversals != d.min_reversals {
+        s.min_reversals = d.min_reversals;
+        changed = true;
+    }
+    if s.max_box_px == V1_MAX_BOX_PX && s.max_box_px != d.max_box_px {
+        s.max_box_px = d.max_box_px;
+        changed = true;
+    }
+    changed
+}
+
+/// Parse + migrate + sanitize. The `bool` reports whether v1 sensitivity
+/// defaults were upgraded.
+fn parse_inner(text: &str) -> Result<(Config, bool), toml::de::Error> {
+    let probe: VersionProbe = toml::from_str(text)?;
+    let mut cfg: Config = toml::from_str(text)?;
+
+    // A missing `config_version` means the file was generated by v1 (or
+    // hand-written against the v1 defaults): upgrade only untouched fields.
+    let mut migrated = false;
+    if probe.config_version.unwrap_or(1) < CONFIG_VERSION {
+        migrated = migrate_v1_sensitivity(&mut cfg.sensitivity);
+    }
+    cfg.config_version = Some(CONFIG_VERSION);
+    cfg.sanitize();
+    Ok((cfg, migrated))
+}
+
+/// Parse a config from TOML text, migrate v1 thresholds, and sanitize it.
+pub fn parse(text: &str) -> Result<Config, toml::de::Error> {
+    parse_inner(text).map(|(cfg, _)| cfg)
+}
+
+/// Load an existing config file. Never creates the file; a clean v1 file
+/// with old default thresholds is migrated in memory only.
 pub fn load(path: &Path) -> io::Result<Config> {
     let text = fs::read_to_string(path)?;
     parse(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
@@ -139,10 +228,19 @@ pub fn load(path: &Path) -> io::Result<Config> {
 /// Load `path`, or create it with documented defaults when missing.
 ///
 /// Returns `(config, created)`. A malformed existing file returns an error
-/// and is left untouched on disk.
+/// and is left untouched on disk. An unmodified/default v1 file is migrated
+/// to the v2 thresholds and rewritten once so the file matches behaviour.
 pub fn load_or_create(path: &Path) -> io::Result<(Config, bool)> {
     if path.exists() {
-        return load(path).map(|c| (c, false));
+        let text = fs::read_to_string(path)?;
+        let (cfg, migrated) = parse_inner(&text)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if migrated {
+            // Best effort: a failed rewrite must never block startup; the
+            // migrated values are already active in memory.
+            let _ = fs::write(path, render_toml(&cfg).as_bytes());
+        }
+        return Ok((cfg, false));
     }
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
@@ -164,6 +262,10 @@ pub fn render_toml(cfg: &Config) -> String {
     s.push_str("# Shake the mouse in place to temporarily enlarge the cursor.\n");
     s.push_str("# Edit, save, then choose \"Reload Config\" from the tray menu.\n\n");
 
+    s.push_str("# Config schema version. Files without this key hold v1 thresholds;\n");
+    s.push_str("# v1 default values are upgraded to the v2 defaults on load.\n");
+    let _ = writeln!(s, "config_version = {}", CONFIG_VERSION);
+    s.push('\n');
     let _ = writeln!(s, "# Master switch (the tray menu can also pause/resume).");
     let _ = writeln!(s, "enabled = {}", cfg.enabled);
     s.push('\n');
@@ -182,20 +284,21 @@ pub fn render_toml(cfg: &Config) -> String {
     let _ = writeln!(s, "ignore_apps = [{}]", apps.join(", "));
     s.push('\n');
     s.push_str("# Shake detector. All motion must fit inside `window_ms`.\n");
+    s.push_str("# Speeds/distances are in raw mouse counts (DPI-dependent).\n");
     s.push_str("[sensitivity]\n");
-    s.push_str("# Sliding time window for the shake (ms).\n");
+    s.push_str("# Sliding time window for the shake (ms). 750 fits a ~3 Hz wiggle.\n");
     let _ = writeln!(s, "window_ms = {}", cfg.sensitivity.window_ms);
-    s.push_str("# Minimum horizontal speed (raw px/sec) to count as a shake.\n");
+    s.push_str("# Minimum mean horizontal speed (raw counts/sec) per swing.\n");
     let _ = writeln!(
         s,
         "min_velocity = {}",
         fmt_f32(cfg.sensitivity.min_velocity)
     );
-    s.push_str("# Minimum horizontal travel per 10 ms sample bucket (px).\n");
+    s.push_str("# Minimum horizontal travel per 10 ms bucket (counts); jitter filter.\n");
     let _ = writeln!(s, "min_step_px = {}", fmt_f32(cfg.sensitivity.min_step_px));
     s.push_str("# Required number of X-axis direction reversals (4 = 5 swings).\n");
     let _ = writeln!(s, "min_reversals = {}", cfg.sensitivity.min_reversals);
-    s.push_str("# Max width/height of the motion bounding box (px). Keeps it \"in place\".\n");
+    s.push_str("# Max width/height of the motion box (counts). 1200 ~ 1.9 cm at 1600 DPI.\n");
     let _ = writeln!(s, "max_box_px = {}", fmt_f32(cfg.sensitivity.max_box_px));
     s
 }
@@ -257,6 +360,7 @@ mod tests {
     #[test]
     fn defaults_match_spec() {
         let c = Config::default();
+        assert_eq!(c.config_version, Some(CONFIG_VERSION));
         assert!(c.enabled);
         assert_eq!(c.max_scale, 3.5);
         assert_eq!(c.hold_ms, 450);
@@ -267,10 +371,11 @@ mod tests {
                 "VALORANT-Win64-Shipping.exe".to_string()
             ]
         );
-        assert_eq!(c.sensitivity.window_ms, 350);
+        assert_eq!(c.sensitivity.window_ms, 750);
+        assert_eq!(c.sensitivity.min_velocity, 600.0);
+        assert_eq!(c.sensitivity.min_step_px, 3.0);
         assert_eq!(c.sensitivity.min_reversals, 4);
-        assert!(c.sensitivity.min_velocity > 0.0);
-        assert!(c.sensitivity.max_box_px > 0.0);
+        assert_eq!(c.sensitivity.max_box_px, 1200.0);
     }
 
     #[test]
@@ -285,17 +390,117 @@ mod tests {
         assert_eq!(cfg, Config::default());
 
         let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("config_version = 2"));
         assert!(text.contains("max_scale = 3.5"));
         assert!(text.contains("hold_ms = 450"));
         assert!(text.contains("Adobe Premiere Pro.exe"));
         assert!(text.contains("VALORANT-Win64-Shipping.exe"));
         assert!(text.contains("enabled = true"));
         assert!(text.contains("[sensitivity]"));
+        assert!(text.contains("window_ms = 750"));
+        assert!(text.contains("min_velocity = 600.0"));
+        assert!(text.contains("min_step_px = 3.0"));
+        assert!(text.contains("min_reversals = 4"));
+        assert!(text.contains("max_box_px = 1200.0"));
 
         // Second call must read, not recreate.
         let (cfg2, created2) = load_or_create(&path).expect("reload config");
         assert!(!created2);
         assert_eq!(cfg2, Config::default());
+    }
+
+    /// The exact file generated by CursorPop v1 (no `config_version` key).
+    const V1_CONFIG: &str = "\
+# CursorPop configuration
+enabled = true
+max_scale = 3.5
+hold_ms = 450
+ignore_apps = [\"Adobe Premiere Pro.exe\", \"VALORANT-Win64-Shipping.exe\"]
+
+[sensitivity]
+window_ms = 350
+min_velocity = 900.0
+min_step_px = 6.0
+min_reversals = 4
+max_box_px = 120.0
+";
+
+    #[test]
+    fn v1_default_config_is_migrated_and_rewritten_in_temp_dir() {
+        let tmp = TempDir::new("cfg-v1");
+        let path = tmp.path().join("config.toml");
+        fs::write(&path, V1_CONFIG).unwrap();
+
+        let (cfg, created) = load_or_create(&path).expect("load v1 config");
+        assert!(!created, "existing file must not be reported as created");
+        assert_eq!(cfg.sensitivity, Sensitivity::default());
+        assert_eq!(cfg.config_version, Some(CONFIG_VERSION));
+
+        // The migrated file on disk now matches behaviour and is v2.
+        let on_disk = fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("config_version = 2"));
+        assert!(on_disk.contains("window_ms = 750"));
+        assert!(on_disk.contains("min_velocity = 600.0"));
+        assert!(on_disk.contains("min_step_px = 3.0"));
+        assert!(on_disk.contains("max_box_px = 1200.0"));
+        assert_eq!(parse(&on_disk).unwrap(), cfg);
+
+        // Loading the migrated file changes nothing further.
+        let (again, created2) = load_or_create(&path).expect("reload migrated config");
+        assert!(!created2);
+        assert_eq!(again, cfg);
+    }
+
+    #[test]
+    fn v1_migration_keeps_user_customized_thresholds() {
+        let tmp = TempDir::new("cfg-v1-custom");
+        let path = tmp.path().join("config.toml");
+        // v1 file where the user raised the velocity but kept the rest.
+        let text = "max_scale = 4.0\n\
+                    [sensitivity]\nwindow_ms = 350\nmin_velocity = 1500.0\n\
+                    min_step_px = 6.0\nmin_reversals = 6\nmax_box_px = 120.0\n";
+        fs::write(&path, text).unwrap();
+
+        let (cfg, _) = load_or_create(&path).unwrap();
+        assert_eq!(cfg.max_scale, 4.0);
+        assert_eq!(cfg.sensitivity.min_velocity, 1500.0, "custom speed kept");
+        assert_eq!(cfg.sensitivity.min_reversals, 6, "custom reversals kept");
+        // Untouched v1 defaults were upgraded.
+        assert_eq!(cfg.sensitivity.window_ms, 750);
+        assert_eq!(cfg.sensitivity.min_step_px, 3.0);
+        assert_eq!(cfg.sensitivity.max_box_px, 1200.0);
+        let on_disk = fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("min_velocity = 1500.0"));
+        assert!(on_disk.contains("min_reversals = 6"));
+    }
+
+    #[test]
+    fn v2_config_with_explicit_v1_values_is_not_migrated_or_rewritten() {
+        let tmp = TempDir::new("cfg-v2-explicit");
+        let path = tmp.path().join("config.toml");
+        let text = "# my tuned v2 config\nconfig_version = 2\n\
+                    [sensitivity]\nwindow_ms = 350\nmin_velocity = 900.0\n\
+                    min_step_px = 6.0\nmin_reversals = 4\nmax_box_px = 120.0\n";
+        fs::write(&path, text).unwrap();
+
+        let (cfg, _) = load_or_create(&path).unwrap();
+        assert_eq!(cfg.sensitivity.window_ms, 350, "v2 file must be left alone");
+        assert_eq!(cfg.sensitivity.min_velocity, 900.0);
+        assert_eq!(cfg.sensitivity.min_step_px, 6.0);
+        assert_eq!(cfg.sensitivity.max_box_px, 120.0);
+        assert_eq!(cfg.config_version, Some(2));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            text,
+            "a v2 file must never be rewritten"
+        );
+    }
+
+    #[test]
+    fn explicit_v1_version_is_migrated() {
+        let cfg = parse("config_version = 1\n[sensitivity]\nwindow_ms = 350\nmin_velocity = 900.0\nmin_step_px = 6.0\nmax_box_px = 120.0\n").unwrap();
+        assert_eq!(cfg.sensitivity, Sensitivity::default());
+        assert_eq!(cfg.config_version, Some(2));
     }
 
     #[test]

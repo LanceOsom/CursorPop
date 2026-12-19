@@ -37,6 +37,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
+use crate::dlog;
+
 /// ~60 fps timer interval for the animation.
 pub const FRAME_INTERVAL_MS: u32 = 16;
 /// Ease-out grow duration.
@@ -121,23 +123,54 @@ unsafe fn capture_cursor_image_inner() -> CursorImage {
 
     let mut ci: CURSORINFO = zeroed();
     ci.cbSize = size_of::<CURSORINFO>() as u32;
-    if GetCursorInfo(&mut ci) == 0 || ci.hCursor.is_null() || (ci.flags & CURSOR_SHOWING) == 0 {
+    if GetCursorInfo(&mut ci) == 0 {
+        dlog!(
+            "cursor: GetCursorInfo failed: {} -> fallback vector arrow 32x32",
+            io::Error::last_os_error()
+        );
+        return CursorImage::fallback_arrow();
+    }
+    if ci.hCursor.is_null() || (ci.flags & CURSOR_SHOWING) == 0 {
+        dlog!(
+            "cursor: no visible cursor (hCursor=0x{:X} flags=0x{:X}) -> fallback vector arrow 32x32",
+            ci.hCursor as usize,
+            ci.flags
+        );
         return CursorImage::fallback_arrow();
     }
 
     if !standard_arrow.is_null() && ci.hCursor == standard_arrow {
         // Standard arrow: keep the system cursor's real pixel size (DPI and
         // accessibility cursor sizing) but draw it as crisp vector art.
-        let dims = icon_dims_and_cleanup(ci.hCursor);
-        return match dims {
-            Some((w, h)) => CursorImage::vector_arrow(w, h),
-            None => CursorImage::fallback_arrow(),
+        return match icon_dims_and_cleanup(ci.hCursor) {
+            Some((w, h)) => {
+                dlog!("cursor: standard arrow (IDC_ARROW) {w}x{h} -> vector arrow");
+                CursorImage::vector_arrow(w, h)
+            }
+            None => {
+                dlog!("cursor: standard arrow dimensions unreadable -> fallback vector arrow 32x32");
+                CursorImage::fallback_arrow()
+            }
         };
     }
 
     match snapshot_cursor(ci.hCursor) {
-        Some(img) => img,
-        None => CursorImage::fallback_arrow(),
+        Some(img) => {
+            let (bw, bh) = img.base_size();
+            let (hx, hy) = img.hotspot();
+            dlog!(
+                "cursor: custom cursor hCursor=0x{:X} -> bitmap {bw}x{bh} hotspot=({hx},{hy})",
+                ci.hCursor as usize
+            );
+            img
+        }
+        None => {
+            dlog!(
+                "cursor: custom cursor hCursor=0x{:X} unsupported/unreadable -> fallback vector arrow 32x32",
+                ci.hCursor as usize
+            );
+            CursorImage::fallback_arrow()
+        }
     }
 }
 
@@ -198,6 +231,10 @@ unsafe fn bitmap_dims(hbm: HBITMAP) -> Option<(u32, u32)> {
 unsafe fn snapshot_cursor(hcursor: HCURSOR) -> Option<CursorImage> {
     let mut ii: ICONINFO = zeroed();
     if GetIconInfo(hcursor, &mut ii) == 0 {
+        dlog!(
+            "cursor: GetIconInfo failed: {}",
+            io::Error::last_os_error()
+        );
         return None;
     }
     let _guard = IconBitmaps {
@@ -206,6 +243,7 @@ unsafe fn snapshot_cursor(hcursor: HCURSOR) -> Option<CursorImage> {
     };
     if ii.hbmColor.is_null() {
         // Monochrome cursor (no color bitmap): use the fallback.
+        dlog!("cursor: monochrome cursor (hbmColor is null)");
         return None;
     }
 
@@ -216,16 +254,25 @@ unsafe fn snapshot_cursor(hcursor: HCURSOR) -> Option<CursorImage> {
         &mut bm as *mut BITMAP as *mut c_void,
     ) == 0
     {
+        dlog!(
+            "cursor: GetObjectW(hbmColor) failed: {}",
+            io::Error::last_os_error()
+        );
         return None;
     }
     let (w, h, bpp) = (bm.bmWidth, bm.bmHeight, bm.bmBitsPixel);
     if w <= 0 || h <= 0 || w > 512 || h > 512 || (bpp != 32 && bpp != 24) {
+        dlog!("cursor: unsupported cursor bitmap {w}x{h} bpp={bpp}");
         return None;
     }
     let (w, h) = (w as u32, h as u32);
 
     let hdc = GetDC(null_mut());
     if hdc.is_null() {
+        dlog!(
+            "cursor: GetDC(NULL) failed: {}",
+            io::Error::last_os_error()
+        );
         return None;
     }
     let result = extract_cursor_pixels(hdc, &ii, w, h, bpp);
@@ -253,6 +300,7 @@ unsafe fn extract_cursor_pixels(
         DIB_RGB_COLORS,
     );
     if lines != h as i32 {
+        dlog!("cursor: GetDIBits(color) copied {lines} of {h} scanlines");
         return None;
     }
 
@@ -275,6 +323,12 @@ unsafe fn extract_cursor_pixels(
             .collect()
     };
 
+    dlog!(
+        "cursor: extracted {w}x{h} src_bpp={src_bpp} transparency={} hotspot=({},{})",
+        if has_alpha { "alpha channel" } else { "AND mask" },
+        ii.xHotspot,
+        ii.yHotspot
+    );
     Some(CursorImage::Bitmap {
         width: w,
         height: h,
@@ -302,6 +356,7 @@ unsafe fn read_and_mask(hdc: HDC, hbm_mask: HBITMAP, w: u32, h: u32) -> Option<V
         DIB_RGB_COLORS,
     );
     if lines != h as i32 {
+        dlog!("cursor: GetDIBits(AND mask) copied {lines} of {h} scanlines");
         return None;
     }
     let mut out = Vec::with_capacity((w * h) as usize);
@@ -652,7 +707,13 @@ impl Overlay {
                     lpszClassName: class_name.as_ptr(),
                     ..zeroed()
                 };
-                RegisterClassW(&wc);
+                if RegisterClassW(&wc) == 0 {
+                    // ERROR_CLASS_ALREADY_EXISTS (1410) is harmless here.
+                    dlog!(
+                        "overlay: RegisterClassW: {}",
+                        io::Error::last_os_error()
+                    );
+                }
                 OVERLAY_CLASS_REGISTERED.store(true, Ordering::Release);
             }
 
@@ -678,12 +739,17 @@ impl Overlay {
                 null(),
             );
             if hwnd.is_null() {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                dlog!(
+                    "overlay: CreateWindowExW failed (ex_style=0x{ex_style:X}): {err}"
+                );
+                return Err(err);
             }
 
             let mem_dc = CreateCompatibleDC(null_mut());
             if mem_dc.is_null() {
                 let err = io::Error::last_os_error();
+                dlog!("overlay: CreateCompatibleDC failed: {err}");
                 DestroyWindow(hwnd);
                 return Err(err);
             }
@@ -693,6 +759,7 @@ impl Overlay {
             let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             if dib.is_null() || bits.is_null() {
                 let err = io::Error::last_os_error();
+                dlog!("overlay: CreateDIBSection({cap_w}x{cap_h}) failed: {err}");
                 DeleteDC(mem_dc);
                 DestroyWindow(hwnd);
                 return Err(err);
@@ -710,6 +777,10 @@ impl Overlay {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
 
+            dlog!(
+                "overlay: created WS_EX_LAYERED|TRANSPARENT|TOPMOST|TOOLWINDOW|NOACTIVATE popup hwnd=0x{:X} cap={cap_w}x{cap_h}",
+                hwnd as usize
+            );
             Ok(Self {
                 hwnd,
                 mem_dc,
@@ -725,12 +796,31 @@ impl Overlay {
 
     /// Upload a `w` x `h` premultiplied frame positioned at screen `(dst_x,
     /// dst_y)` (the window's top-left) and show it on the first call.
-    fn present(&mut self, pixels: &[u32], w: u32, h: u32, dst_x: i32, dst_y: i32) {
+    /// Failures (and the `GetLastError` code) are logged under `--debug`.
+    fn present(
+        &mut self,
+        pixels: &[u32],
+        w: u32,
+        h: u32,
+        dst_x: i32,
+        dst_y: i32,
+    ) -> io::Result<()> {
         if w == 0 || h == 0 || w > self.cap_w || h > self.cap_h {
-            return;
+            dlog!(
+                "overlay: frame {w}x{h} exceeds DIB {}x{}",
+                self.cap_w,
+                self.cap_h
+            );
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "frame larger than DIB",
+            ));
         }
         if pixels.len() < (w * h) as usize {
-            return;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "frame pixel buffer too small",
+            ));
         }
         unsafe {
             // Row-by-row copy into the top-left `w` x `h` region of the DIB.
@@ -744,7 +834,9 @@ impl Overlay {
 
             let screen_dc = GetDC(null_mut());
             if screen_dc.is_null() {
-                return;
+                let err = io::Error::last_os_error();
+                dlog!("overlay: GetDC(NULL) failed: {err}");
+                return Err(err);
             }
             let pt_dst = POINT { x: dst_x, y: dst_y };
             let size = SIZE {
@@ -769,12 +861,36 @@ impl Overlay {
                 &blend,
                 ULW_ALPHA,
             );
+            // Capture GetLastError before ReleaseDC can overwrite it.
+            let failure = if ok == 0 {
+                Some(io::Error::last_os_error())
+            } else {
+                None
+            };
             ReleaseDC(null_mut(), screen_dc);
 
-            if ok != 0 && !self.shown {
-                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                self.shown = true;
+            if let Some(err) = failure {
+                dlog!(
+                    "overlay: UpdateLayeredWindow FAILED at ({dst_x},{dst_y}) {w}x{h}: {err} (GetLastError={})",
+                    err.raw_os_error().unwrap_or(0)
+                );
+                return Err(err);
             }
+
+            if !self.shown {
+                // ShowWindow's return is the PREVIOUS visibility state: 0
+                // here means "was hidden", which is the expected case.
+                let was_visible = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                self.shown = true;
+                dlog!(
+                    "overlay: first frame shown via UpdateLayeredWindow at ({dst_x},{dst_y}) {w}x{h} (GetLastError=0); ShowWindow(SW_SHOWNOACTIVATE) was_visible={was_visible}"
+                );
+            } else {
+                dlog!(
+                    "overlay: UpdateLayeredWindow ok at ({dst_x},{dst_y}) {w}x{h} (GetLastError=0)"
+                );
+            }
+            Ok(())
         }
     }
 }
@@ -836,6 +952,7 @@ impl Animator {
     /// animation. Call [`Animator::step`] roughly every `FRAME_INTERVAL_MS`
     /// and drop the animator when `step` returns `false`.
     pub fn start(max_scale: f32, hold_ms: u32, now_ms: u64) -> io::Result<Self> {
+        dlog!("overlay: Animator::start max_scale={max_scale} hold_ms={hold_ms} now_ms={now_ms}");
         let image = capture_cursor_image();
         Self::with_image(image, max_scale, hold_ms, now_ms)
     }
@@ -888,7 +1005,16 @@ impl Animator {
             },
         };
 
-        let overlay = Overlay::new(max_w, max_h)?;
+        let overlay = match Overlay::new(max_w, max_h) {
+            Ok(o) => o,
+            Err(e) => {
+                dlog!("overlay: Overlay::new({max_w}x{max_h}) failed: {e}");
+                return Err(e);
+            }
+        };
+        dlog!(
+            "overlay: animator ready base={base_w}x{base_h} max={max_w}x{max_h} hotspot=({hs_x},{hs_y}) scale={max_scale} hold_ms={hold_ms}"
+        );
         Ok(Self {
             overlay,
             source,
@@ -906,7 +1032,10 @@ impl Animator {
         let Some(scale) = scale_at(elapsed, self.max_scale, self.hold_ms) else {
             return false;
         };
-        let _ = self.render(scale);
+        if let Err(e) = self.render(scale) {
+            // Keep animating: a single dropped frame must not freeze the pop.
+            dlog!("overlay: frame at {elapsed:.0} ms (scale {scale:.2}x) failed: {e}");
+        }
         true
     }
 
@@ -931,13 +1060,14 @@ impl Animator {
         let mut pt = POINT { x: 0, y: 0 };
         unsafe {
             if GetCursorPos(&mut pt) == 0 {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                dlog!("overlay: GetCursorPos failed: {err}");
+                return Err(err);
             }
         }
         let dst_x = pt.x - hx.round() as i32;
         let dst_y = pt.y - hy.round() as i32;
-        self.overlay.present(&pixels, tw, th, dst_x, dst_y);
-        Ok(())
+        self.overlay.present(&pixels, tw, th, dst_x, dst_y)
     }
 }
 
