@@ -30,11 +30,11 @@ smoothly enlarges the mouse cursor when you shake it in place — the macOS
 | Module | Responsibility |
 | --- | --- |
 | `src/main.rs` | Single-threaded message loop, `--debug` parsing, single-instance mutex, DPI awareness, `arrow_only_pop` filter, Test Pop / menu handling, fatal startup dialogs, teardown order |
-| `src/config.rs` | Load / auto-generate `%APPDATA%\CursorPop\config.toml`, `config_version` v3 + v1→v2 threshold migration + `arrow_only_pop` default, clamping, commented template |
+| `src/config.rs` | Load / auto-generate `%APPDATA%\CursorPop\config.toml`, `config_version` v4 + v1→v2 threshold migration + legacy `hold_ms` default migration + `arrow_only_pop` default, clamping, commented template |
 | `src/raw_input.rs` | Hidden `HWND_MESSAGE` window + `RIDEV_INPUTSINK` registration, explicit relative-flag check, `RAWMOUSE` delta parsing into a bounded queue, error/delta debug logging |
 | `src/shake.rs` | Pure, unit-tested in-place shake detector (ring buffer of 10 ms buckets, 750 ms window, strict direction alternation, rejection reasons for diagnostics) |
 | `src/suppress.rs` | `SHQueryUserNotificationState` (only D3D fullscreen + presentation mode block) + foreground process check against `ignore_apps`; `inspect()` report for `--debug` |
-| `src/overlay.rs` | Cursor snapshot → premultiplied BGRA, `arrow_only_pop` cursor classification, vector-arrow fallback + one-entry render cache, resampling, temporary layered window, damped-spring animation with `Instant` timing / `DwmFlush` pacing, mid-animation DPI/monitor rebase, logged `UpdateLayeredWindow` errors |
+| `src/overlay.rs` | Cursor snapshot → premultiplied BGRA, `arrow_only_pop` cursor classification, vector-arrow fallback + one-entry render cache, resampling, temporary layered window, critically damped spring animation with `Instant` timing / `DwmFlush` pacing, mid-animation DPI/monitor rebase, logged `UpdateLayeredWindow` errors |
 | `src/tray.rs` | `Shell_NotifyIconW` tray icon and right-click menu (Test Pop, Pause/Resume, Open config.toml, Reload Config, Quit) |
 | `src/debug.rs` | `--debug` gate, `%TEMP%\cursorpop-debug.log` sink, `dlog!` macro |
 
@@ -104,11 +104,14 @@ exercised on demand.
 
 ### Animation
 
-Damped-spring grow (`150 ms`) → hold (`hold_ms`) → damped-spring settle
-(`260 ms`) back to 1.0x. The normalized spring response (ζ = 0.8 sampled at
-its first peak) starts with zero velocity, accelerates crisply through the
-middle, and lands at exactly its target with zero velocity — so the grow →
-hold, hold → settle and settle → 1.0x hand-offs never snap or overshoot.
+Critically damped spring grow (`150 ms`) → hold (`hold_ms`, default `100 ms`)
+→ critically damped spring settle (`150 ms`) back to 1.0x — `400 ms` total
+with defaults. The normalized spring response (ζ = 1.0, ω = 7) starts with
+zero velocity, rises monotonically, and lands at exactly its target with no
+overshoot and a negligible tail (the last 1% of each phase moves < 0.001) —
+so the grow → hold, hold → settle and settle → 1.0x hand-offs never snap or
+linger. Stopping a shake shrinks the cursor back to normal promptly instead
+of hanging at peak size.
 
 Frames are driven by high-resolution `Instant` (`QueryPerformanceCounter`)
 elapsed time, never `WM_TIMER`. While a pop is active the loop polls input
@@ -194,10 +197,10 @@ cursor filter. It exercises the cursor capture → layered window →
 `%APPDATA%\CursorPop\config.toml` is generated on first run:
 
 ```toml
-config_version = 3
+config_version = 4
 enabled = true
 max_scale = 3.5
-hold_ms = 450
+hold_ms = 100
 arrow_only_pop = true
 ignore_apps = ["Adobe Premiere Pro.exe", "VALORANT-Win64-Shipping.exe"]
 
@@ -213,26 +216,34 @@ Edit, save, then pick **Reload Config** from the tray menu. A malformed
 file is never overwritten: the app keeps running with its previous
 (in-memory) settings. Out-of-range or non-finite values are clamped.
 
-### Migration (v1 / v2 → v3)
+### Migration (v1 / v2 / v3 → v4)
 
 * **v1** files have no `config_version` key (or `config_version = 1`). On
   load, each sensitivity field still equal to the exact v1 default is
   upgraded to the v2 default; fields the user customized are kept as-is.
-  Missing `arrow_only_pop` resolves to `true`. A migrated default v1 file is
-  rewritten once as `config_version = 3`; a v1 file with custom sensitivity
-  values is left untouched on disk while still getting `arrow_only_pop =
-  true` in memory.
+  Missing `arrow_only_pop` resolves to `true`. A legacy default `hold_ms =
+  450` is upgraded to `100` in memory; a custom `hold_ms` is kept. A migrated
+  default v1 file is rewritten once as `config_version = 4`; a v1 file with
+  custom sensitivity values is left untouched on disk while still getting
+  the in-memory upgrades.
 * **v2** files are never migrated or rewritten, even if they explicitly set
   old v1 thresholds or omit `arrow_only_pop` (which defaults to `true` in
   memory). Custom values — including an explicit `arrow_only_pop = false`
-  already present in a v2 file — are preserved verbatim.
-* **v3** files keep `arrow_only_pop` exactly as written across reloads;
-  `render_toml` round-trips it with the rest of the config.
+  already present in a v2 file — are preserved verbatim. A legacy default
+  `hold_ms = 450` is upgraded to `100` in memory only; any other `hold_ms`
+  is kept.
+* **v3** files keep `arrow_only_pop` exactly as written across reloads and
+  are not rewritten on load; a legacy default `hold_ms = 450` is likewise
+  upgraded to `100` in memory while custom values are preserved.
+* **v4** files keep every explicit value verbatim, including `hold_ms = 450`
+  if the user deliberately chooses it. `render_toml` round-trips v4,
+  `arrow_only_pop` and `hold_ms` with the rest of the config.
 
 The live config created by v1 is therefore upgraded automatically on next
-launch, or immediately when **Reload Config** is used. Existing v2 live
-configs are read in place without being rewritten and gain
-`arrow_only_pop = true` behaviour until the user edits them.
+launch, or immediately when **Reload Config** is used. Existing v2/v3 live
+configs are read in place without being rewritten and gain the new in-memory
+defaults (including the 100 ms hold) until the user edits them. Custom
+`hold_ms` values in existing configs are never clobbered.
 
 ## Build & Test
 
@@ -247,21 +258,24 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
 
 ## Verification Status
 
-* `cargo test` — 70 passed, 0 failed, 0 ignored (config defaults +
-  generation/parsing/sanitizing + v1→v2 threshold migration + v2
-  no-rewrite/custom preservation + v3 `arrow_only_pop` round-trip in temp
-  dirs, realistic 800/1600 DPI wiggles at 125/500/1000 Hz polling,
-  trigger/non-trigger cases, alternation false-positive guard, rejection
-  outcomes, suppression state mapping incl. `QUNS_BUSY` allowed, overlay
-  math/spring timeline/no-snap boundary checks, `IDC_HAND` / `IDC_IBEAM` /
-  `IDC_WAIT` / hidden-cursor filtering with `arrow_only_pop` on and off,
-  vector-arrow cache reuse, vector-arrow checks, in-memory GDI custom alpha
-  cursor extraction, legacy 24bpp/zero-alpha AND-mask extraction, standard
-  `IDC_ARROW` handle snapshot, empty/unreadable cursor fallback, raw-input
-  flag/header/queue checks, tray menu id mapping, debug-disabled no-op).
+* `cargo test` — 73 passed, 0 failed, 0 ignored (config defaults +
+  generation/parsing/sanitizing + legacy `hold_ms = 450` → `100` migration
+  without rewriting old files + custom `hold_ms` preservation (v1/v2/v3/v4)
+  + v1→v2 threshold migration + v2 no-rewrite/custom preservation + v3/v4
+  `arrow_only_pop` round-trip in temp dirs, realistic 800/1600 DPI wiggles at
+  125/500/1000 Hz polling, trigger/non-trigger cases, alternation
+  false-positive guard, rejection outcomes, suppression state mapping incl.
+  `QUNS_BUSY` allowed, overlay math/critically damped spring timeline/faster
+  400 ms default settle/no-snap boundary/no-tail checks, `IDC_HAND` /
+  `IDC_IBEAM` / `IDC_WAIT` / hidden-cursor filtering with `arrow_only_pop`
+  on and off, vector-arrow cache reuse, vector-arrow checks, in-memory GDI
+  custom alpha cursor extraction, legacy 24bpp/zero-alpha AND-mask
+  extraction, standard `IDC_ARROW` handle snapshot, empty/unreadable cursor
+  fallback, raw-input flag/header/queue checks, tray menu id mapping,
+  debug-disabled no-op).
 * `cargo build --release` — succeeds with zero warnings; `cursorpop.exe`
-  is **526,336 bytes (514.0 KB / 0.50 MB)**, SHA-256
-  `A0F9E410F9D35B5F47AAE178D4D09C75B7D4BD04B61F29199A93655F30E483FF`.
+  is **525,824 bytes (513.5 KB / 0.50 MB)**, SHA-256
+  `CCC4290AB8091F99D3CB86EAFE8006081E8541C4F9BDA26ECB4B1C4E6989AC34`.
 * `devkit.check()` and `devkit.audit()` results are recorded in the handoff
   for this change.
 * The rebuilt exe was **not** launched for this polish/filter pass (no
@@ -269,8 +283,9 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
 
 Not verified (the exe was deliberately not launched):
 
-* Live shake → pop on real hardware with the new spring timing / `DwmFlush`
-  pacing, mid-animation multi-monitor or DPI-change rebase, `arrow_only_pop`
+* Live shake → pop on real hardware with the faster 100 ms hold / 150 ms
+  critically damped settle and `DwmFlush` pacing, mid-animation multi-monitor
+  or DPI-change rebase, `arrow_only_pop`
   skipping a real `IDC_HAND`/`IDC_IBEAM` cursor (unit-tested with real
   `LoadCursorW` handles only), **Test Pop** visibility on screen, tray menu
   interaction, icon appearance in the notification area, suppression inside

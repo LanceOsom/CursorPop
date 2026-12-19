@@ -20,11 +20,18 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 /// * v2: thresholds sized for realistic 800-1600 DPI wiggles.
 /// * v3: adds `arrow_only_pop` (default `true`); the v1 sensitivity upgrade
 ///   stays scoped to v1 files and is never applied to v2+ files.
-pub const CONFIG_VERSION: u32 = 3;
+/// * v4: faster post-shake settle (`hold_ms` default 450 -> 100). Legacy
+///   v1-v3 files still holding the exact old default 450 are upgraded in
+///   memory; custom values (and explicit 450 in v4+ files) are preserved.
+pub const CONFIG_VERSION: u32 = 4;
 
 pub const DEFAULT_MAX_SCALE: f32 = 3.5;
-pub const DEFAULT_HOLD_MS: u32 = 450;
+pub const DEFAULT_HOLD_MS: u32 = 100;
 pub const DEFAULT_ARROW_ONLY_POP: bool = true;
+
+/// Legacy `hold_ms` default written by v1-v3. Kept only so old configs can
+/// be migrated without clobbering values the user actually customized.
+const LEGACY_DEFAULT_HOLD_MS: u32 = 450;
 
 /// v1 sensitivity defaults, kept only so old config files can be migrated.
 const V1_WINDOW_MS: u32 = 350;
@@ -46,6 +53,7 @@ pub struct Config {
     /// Cursor size multiplier at the peak of the animation (1.0 = unchanged).
     pub max_scale: f32,
     /// How long the enlarged cursor stays at `max_scale` before shrinking.
+    /// Default: 100 ms (crisp, responsive shrink after the shake stops).
     pub hold_ms: u32,
     /// Only pop while the active cursor is the arrow. When `true`, link hands,
     /// text I-beams, wait/appstarting, resize/crosshair and any other custom
@@ -219,6 +227,12 @@ fn parse_inner(text: &str) -> Result<(Config, bool), toml::de::Error> {
     if file_version < 2 {
         migrated = migrate_v1_sensitivity(&mut cfg.sensitivity);
     }
+    // v1-v3 generated `hold_ms = 450` as the default. Upgrade only that
+    // exact legacy default to the faster v4 default; custom values are kept.
+    // v4+ files keep an explicit 450 as written. Old files are not rewritten.
+    if file_version < 4 && cfg.hold_ms == LEGACY_DEFAULT_HOLD_MS {
+        cfg.hold_ms = DEFAULT_HOLD_MS;
+    }
     // Missing `arrow_only_pop` in v1/v2 files resolves to its default `true`
     // through serde; an explicit value (including `false`) is preserved.
     cfg.config_version = Some(CONFIG_VERSION);
@@ -243,8 +257,9 @@ pub fn load(path: &Path) -> io::Result<Config> {
 /// Returns `(config, created)`. A malformed existing file returns an error
 /// and is left untouched on disk. An unmodified/default v1 file is migrated
 /// to the current thresholds and rewritten once so the file matches
-/// behaviour; v2 and v3 files are never rewritten on load (a missing
-/// `arrow_only_pop` resolves to its default `true` in memory).
+/// behaviour; v2-v4 files are never rewritten on load (a missing
+/// `arrow_only_pop` resolves to its default `true` in memory, and a legacy
+/// default `hold_ms = 450` is upgraded to 100 in memory only).
 pub fn load_or_create(path: &Path) -> io::Result<(Config, bool)> {
     if path.exists() {
         let text = fs::read_to_string(path)?;
@@ -278,7 +293,8 @@ pub fn render_toml(cfg: &Config) -> String {
     s.push_str("# Edit, save, then choose \"Reload Config\" from the tray menu.\n\n");
 
     s.push_str("# Config schema version. Files without this key hold v1 thresholds;\n");
-    s.push_str("# v1 defaults are upgraded on load, then written as v3 with arrow_only_pop.\n");
+    s.push_str("# legacy defaults are upgraded on load, then written as v4 with\n");
+    s.push_str("# arrow_only_pop and the faster 100 ms default hold.\n");
     let _ = writeln!(s, "config_version = {}", CONFIG_VERSION);
     s.push('\n');
     let _ = writeln!(s, "# Master switch (the tray menu can also pause/resume).");
@@ -288,6 +304,7 @@ pub fn render_toml(cfg: &Config) -> String {
     let _ = writeln!(s, "max_scale = {}", fmt_f32(cfg.max_scale));
     s.push('\n');
     s.push_str("# How long the enlarged cursor is held before shrinking back (ms).\n");
+    s.push_str("# Default 100 ms; shorter = snappier return to normal after a shake.\n");
     let _ = writeln!(s, "hold_ms = {}", cfg.hold_ms);
     s.push('\n');
     s.push_str("# Only pop while the cursor is the arrow. When true, link hands,\n");
@@ -381,10 +398,10 @@ mod tests {
     fn defaults_match_spec() {
         let c = Config::default();
         assert_eq!(c.config_version, Some(CONFIG_VERSION));
-        assert_eq!(c.config_version, Some(3));
+        assert_eq!(c.config_version, Some(4));
         assert!(c.enabled);
         assert_eq!(c.max_scale, 3.5);
-        assert_eq!(c.hold_ms, 450);
+        assert_eq!(c.hold_ms, 100);
         assert!(c.arrow_only_pop, "arrow_only_pop defaults to true");
         assert_eq!(
             c.ignore_apps,
@@ -412,9 +429,9 @@ mod tests {
         assert_eq!(cfg, Config::default());
 
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("config_version = 3"));
+        assert!(text.contains("config_version = 4"));
         assert!(text.contains("max_scale = 3.5"));
-        assert!(text.contains("hold_ms = 450"));
+        assert!(text.contains("hold_ms = 100"));
         assert!(text.contains("arrow_only_pop = true"));
         assert!(text.contains("Adobe Premiere Pro.exe"));
         assert!(text.contains("VALORANT-Win64-Shipping.exe"));
@@ -459,11 +476,13 @@ max_box_px = 120.0
         assert_eq!(cfg.sensitivity, Sensitivity::default());
         assert_eq!(cfg.config_version, Some(CONFIG_VERSION));
         assert!(cfg.arrow_only_pop, "v1 migration enables arrow_only_pop");
+        assert_eq!(cfg.hold_ms, 100, "legacy default hold_ms upgrades to 100 ms");
 
-        // The migrated file on disk now matches behaviour and is v3.
+        // The migrated file on disk now matches behaviour and is v4.
         let on_disk = fs::read_to_string(&path).unwrap();
-        assert!(on_disk.contains("config_version = 3"));
+        assert!(on_disk.contains("config_version = 4"));
         assert!(on_disk.contains("arrow_only_pop = true"));
+        assert!(on_disk.contains("hold_ms = 100"));
         assert!(on_disk.contains("window_ms = 750"));
         assert!(on_disk.contains("min_velocity = 600.0"));
         assert!(on_disk.contains("min_step_px = 3.0"));
@@ -480,14 +499,15 @@ max_box_px = 120.0
     fn v1_migration_keeps_user_customized_thresholds() {
         let tmp = TempDir::new("cfg-v1-custom");
         let path = tmp.path().join("config.toml");
-        // v1 file where the user raised the velocity but kept the rest.
-        let text = "max_scale = 4.0\n\
+        // v1 file where the user raised the velocity and kept a custom hold.
+        let text = "max_scale = 4.0\nhold_ms = 250\n\
                     [sensitivity]\nwindow_ms = 350\nmin_velocity = 1500.0\n\
                     min_step_px = 6.0\nmin_reversals = 6\nmax_box_px = 120.0\n";
         fs::write(&path, text).unwrap();
 
         let (cfg, _) = load_or_create(&path).unwrap();
         assert_eq!(cfg.max_scale, 4.0);
+        assert_eq!(cfg.hold_ms, 250, "custom hold_ms kept through v1 migration");
         assert_eq!(cfg.sensitivity.min_velocity, 1500.0, "custom speed kept");
         assert_eq!(cfg.sensitivity.min_reversals, 6, "custom reversals kept");
         // Untouched v1 defaults were upgraded.
@@ -495,6 +515,7 @@ max_box_px = 120.0
         assert_eq!(cfg.sensitivity.min_step_px, 3.0);
         assert_eq!(cfg.sensitivity.max_box_px, 1200.0);
         let on_disk = fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("hold_ms = 250"));
         assert!(on_disk.contains("min_velocity = 1500.0"));
         assert!(on_disk.contains("min_reversals = 6"));
     }
@@ -567,12 +588,60 @@ max_box_px = 120.0
         let (cfg, _) = load_or_create(&path).unwrap();
         assert!(!cfg.arrow_only_pop);
         assert_eq!(cfg.max_scale, 2.5);
+        assert_eq!(cfg.hold_ms, 100, "missing hold_ms resolves to the new default");
         assert_eq!(cfg.sensitivity, Sensitivity::default());
 
         let rendered = render_toml(&cfg);
-        assert!(rendered.contains("config_version = 3"));
+        assert!(rendered.contains("config_version = 4"));
         assert!(rendered.contains("arrow_only_pop = false"));
         assert_eq!(parse(&rendered).unwrap(), cfg);
+    }
+
+    #[test]
+    fn legacy_default_hold_migrates_in_memory_without_rewriting_v2_or_v3() {
+        for version in [2u32, 3] {
+            let tmp = TempDir::new("cfg-legacy-hold");
+            let path = tmp.path().join("config.toml");
+            let text = format!(
+                "# user file\nconfig_version = {version}\nhold_ms = 450\nmax_scale = 3.5\n"
+            );
+            fs::write(&path, &text).unwrap();
+
+            let (cfg, created) = load_or_create(&path).unwrap();
+            assert!(!created);
+            assert_eq!(cfg.hold_ms, 100, "v{version} legacy default 450 -> 100 in memory");
+            assert_eq!(cfg.config_version, Some(CONFIG_VERSION));
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                text,
+                "v{version} file must not be rewritten"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_hold_ms_is_preserved_old_and_new() {
+        // Custom value in an old v2 file is never clobbered.
+        let tmp = TempDir::new("cfg-custom-hold-old");
+        let path = tmp.path().join("config.toml");
+        let v2 = "config_version = 2\nhold_ms = 325\n";
+        fs::write(&path, v2).unwrap();
+        let (cfg, _) = load_or_create(&path).unwrap();
+        assert_eq!(cfg.hold_ms, 325, "custom value kept");
+        assert_eq!(fs::read_to_string(&path).unwrap(), v2);
+
+        // v4 files may explicitly choose 450 (or any value) and keep it.
+        let v4 = parse("config_version = 4\nhold_ms = 450\n").unwrap();
+        assert_eq!(v4.hold_ms, 450, "explicit 450 in v4 is a user value");
+        let rendered = render_toml(&v4);
+        assert!(rendered.contains("config_version = 4"));
+        assert!(rendered.contains("hold_ms = 450"));
+        assert_eq!(parse(&rendered).unwrap().hold_ms, 450);
+
+        // A v4 file with the new default round-trips too.
+        let fresh = parse(&render_toml(&Config::default())).unwrap();
+        assert_eq!(fresh.hold_ms, DEFAULT_HOLD_MS);
+        assert_eq!(fresh.hold_ms, 100);
     }
 
     #[test]
@@ -592,6 +661,9 @@ max_box_px = 120.0
         assert!(cfg.arrow_only_pop);
         assert_eq!(cfg.ignore_apps, Config::default().ignore_apps);
         assert_eq!(cfg.sensitivity, Sensitivity::default());
+
+        let minimal = parse("max_scale = 4.0\n").unwrap();
+        assert_eq!(minimal.hold_ms, 100, "missing hold_ms defaults to 100 ms");
     }
 
     #[test]

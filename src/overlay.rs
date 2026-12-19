@@ -4,8 +4,8 @@
 //!
 //! Lifecycle (zero idle allocation):
 //!   `Animator::start()` -> snapshot cursor, create layered window + one DIB
-//!   frame tick (high-res `Instant` elapsed) -> damped-spring grow to
-//!       `max_scale`, hold `hold_ms`, damped-spring settle back to 1.0x
+//!   frame tick (high-res `Instant` elapsed) -> critically damped grow to
+//!       `max_scale`, hold `hold_ms`, critically damped settle back to 1.0x
 //!   dropped when `step()` returns false -> DestroyWindow + DeleteObject/DeleteDC
 //!
 //! Pacing prefers `DwmFlush` (vsync/compositor frame) on the active overlay
@@ -49,10 +49,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::dlog;
 
-/// Damped-spring grow duration.
+/// Critically damped grow duration.
 pub const GROW_MS: f32 = 150.0;
-/// Damped-spring settle (shrink) duration.
-pub const SHRINK_MS: f32 = 260.0;
+/// Critically damped settle (shrink) duration. Short enough that stopping a
+/// shake snaps back to 1.0x promptly with no lingering tail.
+pub const SHRINK_MS: f32 = 150.0;
 /// Fallback pacing interval when DWM composition / `DwmFlush` is unavailable.
 pub const FALLBACK_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
@@ -810,16 +811,16 @@ pub fn render_vector_arrow(width: u32, height: u32) -> Vec<u32> {
 // Animation timing (pure)
 // ---------------------------------------------------------------------------
 
-/// Damping ratio of the normalized damped-spring curve used for both the
-/// scale-up and the settle. Slightly underdamped yields a crisp acceleration
-/// followed by a soft, spring-like landing; sampling at the first peak
-/// (`ω_d T = π`) gives exactly zero velocity at both endpoints with no
-/// overshoot after normalization.
-const SPRING_ZETA: f32 = 0.8;
+/// Decay rate of the critically damped (ζ = 1.0) spring over its normalized
+/// phase `t ∈ [0, 1]`. At ω = 7 the step response is already 99.4% settled at
+/// `t = 0.9` and has no oscillation or post-settle float.
+const SPRING_OMEGA: f32 = 7.0;
 
-/// Normalized damped-spring step response on `t ∈ [0, 1]`: starts at 0 with
-/// zero velocity, accelerates, decelerates smoothly, and lands at exactly 1
-/// with zero velocity (so phase hand-offs and the final settle never snap).
+/// Normalized critically damped (ζ = 1.0) spring step response on
+/// `t ∈ [0, 1]`: starts at 0 with zero velocity, rises monotonically, and
+/// lands at exactly 1 with no overshoot and a negligible tail (the last 1%
+/// of the phase moves < 0.001), so phase hand-offs and the final settle
+/// never snap or float.
 fn spring_ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     if t <= 0.0 {
@@ -828,18 +829,17 @@ fn spring_ease(t: f32) -> f32 {
     if t >= 1.0 {
         return 1.0;
     }
-    let root = (1.0 - SPRING_ZETA * SPRING_ZETA).sqrt();
-    // ζωT evaluated at the first oscillator peak (ω_d T = π).
-    let damp = SPRING_ZETA * std::f32::consts::PI / root;
-    let phase = std::f32::consts::PI * t;
-    let decay = (-damp * t).exp();
-    let raw = 1.0 - decay * (phase.cos() + (SPRING_ZETA / root) * phase.sin());
-    let peak = 1.0 + (-damp).exp();
-    (raw / peak).clamp(0.0, 1.0)
+    let x = SPRING_OMEGA * t;
+    let raw = 1.0 - (1.0 + x) * (-x).exp();
+    // Normalize by the un-scaled value at t = 1 so the curve lands exactly on
+    // 1.0 at the end of the phase.
+    let end = 1.0 - (1.0 + SPRING_OMEGA) * (-SPRING_OMEGA).exp();
+    (raw / end).clamp(0.0, 1.0)
 }
 
-/// Scale factor at `elapsed_ms`: damped-spring grow to `max_scale`, hold for
-/// `hold_ms`, damped-spring settle back to 1.0. Returns `None` once finished.
+/// Scale factor at `elapsed_ms`: critically damped grow to `max_scale`, hold
+/// for `hold_ms`, critically damped settle back to 1.0. Returns `None` once
+/// finished.
 pub fn scale_at(elapsed_ms: f32, max_scale: f32, hold_ms: f32) -> Option<f32> {
     if !(elapsed_ms >= 0.0) {
         return None;
@@ -2067,7 +2067,7 @@ mod tests {
     #[test]
     fn scale_timeline_grows_holds_and_shrinks_monotonically() {
         let max = 3.5f32;
-        let hold = 450.0f32;
+        let hold = 100.0f32;
         let total = GROW_MS + hold + SHRINK_MS;
 
         // Starts at 1.0x.
@@ -2154,9 +2154,49 @@ mod tests {
     }
 
     #[test]
+    fn default_pop_settles_quickly_with_critically_damped_spring() {
+        let hold = crate::config::DEFAULT_HOLD_MS as f32;
+        assert_eq!(crate::config::DEFAULT_HOLD_MS, 100);
+        assert!(
+            (140.0..=160.0).contains(&SHRINK_MS),
+            "settle phase must be short: {SHRINK_MS} ms"
+        );
+        assert_eq!(SHRINK_MS, 150.0);
+        assert_eq!(GROW_MS + hold + SHRINK_MS, 400.0);
+
+        let max = crate::config::DEFAULT_MAX_SCALE;
+        let shrink_start = GROW_MS + hold;
+
+        // Still at exactly max_scale right up to the end of the shorter hold.
+        assert!((scale_at(shrink_start - 0.001, max, hold).unwrap() - max).abs() < 1e-3);
+
+        // Critically damped settle: monotonic fall, no overshoot below 1.0x,
+        // mostly settled halfway through the 150 ms phase, gone at 400 ms.
+        let mut prev = max;
+        let mut t = shrink_start;
+        while t < shrink_start + SHRINK_MS {
+            let s = scale_at(t, max, hold).unwrap();
+            assert!(s <= prev + 1e-5, "settle must not bounce at t={t}");
+            assert!(s >= 1.0 - 1e-5, "settle must not overshoot at t={t}");
+            prev = s;
+            t += 1.0;
+        }
+        let mid = scale_at(shrink_start + SHRINK_MS / 2.0, max, hold).unwrap();
+        assert!(
+            mid < 1.0 + (max - 1.0) * 0.2,
+            "settle should be mostly done at mid-phase ({mid})"
+        );
+        // No tail float: the last 1% of the phase contributes < 0.001 and the
+        // critically damped curve has no oscillatory tail.
+        assert!(1.0 - spring_ease(0.99) < 0.001, "tail float");
+        assert!(spring_ease(0.9) > 0.99, "must settle fast without float");
+        assert!(scale_at(shrink_start + SHRINK_MS, max, hold).is_none());
+    }
+
+    #[test]
     fn scale_timeline_has_no_snap_at_phase_boundaries() {
         let max = 3.5f32;
-        let hold = 450.0f32;
+        let hold = 100.0f32;
         let total = GROW_MS + hold + SHRINK_MS;
         // No jump at the very start: after 1 ms the cursor is still ~1.0x.
         let started = scale_at(1.0, max, hold).unwrap();
@@ -2260,11 +2300,11 @@ mod tests {
         assert!(scale_at(GROW_MS + SHRINK_MS, 3.5, 0.0).is_none());
 
         // max_scale = 1.0: stays at 1.0 for the whole timeline then ends.
-        for t in [0.0, GROW_MS / 2.0, GROW_MS + 10.0, GROW_MS + 450.0 + 100.0] {
-            let s = scale_at(t, 1.0, 450.0).unwrap();
+        for t in [0.0, GROW_MS / 2.0, GROW_MS + 10.0, GROW_MS + 100.0 + 50.0] {
+            let s = scale_at(t, 1.0, 100.0).unwrap();
             assert!((s - 1.0).abs() < 1e-6);
         }
-        assert!(scale_at(GROW_MS + 450.0 + SHRINK_MS, 1.0, 450.0).is_none());
+        assert!(scale_at(GROW_MS + 100.0 + SHRINK_MS, 1.0, 100.0).is_none());
     }
 
     #[test]
