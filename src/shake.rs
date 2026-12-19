@@ -11,6 +11,11 @@
 //!   least `min_reversals + 1` fast, strictly alternating segments, the
 //!   entire path fits inside a `max_box_px` bounding box — i.e. shaking in
 //!   place, not sweeping across the screen or scrubbing a timeline.
+//! * A direction reversal always starts a new bucket (even inside the same
+//!   10 ms window), so slow motion does not cancel a burst at a bucket edge.
+//! * Leading slow buckets in a same-direction run are trimmed before the
+//!   speed and bounding-box checks, so a slow warm-up cannot dilute the
+//!   first rapid swing or inflate the burst's path.
 //!
 //! Raw input deltas are device counts (mickeys), independent of the Windows
 //! pointer-speed setting; defaults are sized for 800-1600 DPI mice.
@@ -129,10 +134,12 @@ impl ShakeDetector {
         self.segs.clear();
     }
 
-    /// Clear buffered motion and cooldown (e.g. when the user pauses/resumes).
+    /// Clear buffered motion and cooldown (e.g. when the user pauses/resumes,
+    /// after an animation settles, or after a trigger is rejected/filtered)
+    /// so the next valid burst is evaluated fresh instead of returning
+    /// `Cooldown`.
     pub fn reset_all(&mut self) {
-        self.buckets.clear();
-        self.segs.clear();
+        self.reset();
         self.last_trigger_ms = None;
     }
 
@@ -160,9 +167,16 @@ impl ShakeDetector {
             return PushOutcome::Idle;
         }
 
+        // Accumulate into the open 10 ms bucket only in the same X
+        // direction. Opposite-direction motion (e.g. a rapid reversal at a
+        // misaligned bucket edge right after a slow warm-up) starts a fresh
+        // bucket so the two swings cannot cancel into a slow/empty bucket.
+        let same_direction = self.buckets.back().map_or(false, |back| {
+            back.dx == 0.0 || dx == 0.0 || (back.dx > 0.0) == (dx > 0.0)
+        });
         match self.buckets.back_mut() {
-            Some(back) if t_ms < back.t_ms + BUCKET_MS => {
-                // Same 10 ms bucket: accumulate.
+            Some(back) if same_direction && t_ms < back.t_ms + BUCKET_MS => {
+                // Same 10 ms bucket and direction: accumulate.
                 back.dx += dx;
                 back.dy += dy;
             }
@@ -223,12 +237,35 @@ impl ShakeDetector {
             }
         }
 
-        // Pass 2: mean speed of each segment = travel / elapsed time. The
+        // Pass 2: trim any slow warm-up prefix from each same-direction run,
+        // then measure mean speed over what remains. A slow drift followed
+        // by a hard swing can land in adjacent buckets of the same segment;
+        // the fast suffix must still count as a swing and the slow prefix
+        // must not dilute its velocity or inflate the bounding box. The
         // trailing bucket is still open, so it is credited at least one
         // nominal bucket width.
         let seg_count = self.segs.len();
         for k in 0..seg_count {
-            let seg = self.segs[k];
+            let mut seg = self.segs[k];
+            while seg.first < seg.last {
+                let b = self.buckets[seg.first];
+                let next_t = self.buckets[seg.first + 1].t_ms;
+                let bucket_dur = next_t.saturating_sub(b.t_ms).max(BUCKET_MS) as f32;
+                if b.dx.abs() * 1000.0 / bucket_dur < self.params.min_velocity {
+                    seg.first += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut dist = 0.0f32;
+            for b in self
+                .buckets
+                .iter()
+                .skip(seg.first)
+                .take(seg.last - seg.first + 1)
+            {
+                dist += b.dx.abs();
+            }
             let start_t = self.buckets[seg.first].t_ms;
             let end_t = if seg.last + 1 < n {
                 self.buckets[seg.last + 1].t_ms
@@ -236,7 +273,9 @@ impl ShakeDetector {
                 now_ms.max(start_t + BUCKET_MS)
             };
             let dur_ms = end_t.saturating_sub(start_t).max(BUCKET_MS) as f32;
-            self.segs[k].fast = seg.dist * 1000.0 / dur_ms >= self.params.min_velocity;
+            seg.dist = dist;
+            seg.fast = dist * 1000.0 / dur_ms >= self.params.min_velocity;
+            self.segs[k] = seg;
         }
 
         // The trailing run of fast segments must alternate in direction:
@@ -614,6 +653,147 @@ mod tests {
         // 1 px back-and-forth jitter at 12 ms: below min_step_px and velocity.
         let seq = alternating_x(60, 1.0);
         assert_eq!(feed(&mut det, &seq, 12, 0), None);
+    }
+
+    // ---- slow warm-up -> hard burst across misaligned bucket edges ------
+
+    /// Builds a slow linear drift of `drift_counts` over `drift_ms` sampled
+    /// every `poll_ms` from `start_ms`, then appends `swings` alternating X
+    /// deltas of `fast_amp` starting at `start_ms + drift_ms + gap_ms` every
+    /// `fast_step_ms`. Returns the events and the burst's start timestamp.
+    fn slow_drift_then_burst(
+        drift_counts: i64,
+        drift_ms: u64,
+        poll_ms: u64,
+        start_ms: u64,
+        gap_ms: u64,
+        fast_amp: f32,
+        fast_step_ms: u64,
+        swings: usize,
+    ) -> (Vec<(f32, u64)>, u64) {
+        let mut events = Vec::new();
+        let mut prev = 0i64;
+        let mut t = 0u64;
+        while t <= drift_ms {
+            let num = drift_counts * t as i64;
+            let x = if num >= 0 {
+                (2 * num + drift_ms as i64) / (2 * drift_ms as i64)
+            } else {
+                (2 * num - drift_ms as i64) / (2 * drift_ms as i64)
+            };
+            let dx = x - prev;
+            prev = x;
+            if dx != 0 {
+                events.push((dx as f32, start_ms + t));
+            }
+            t += poll_ms;
+        }
+        let burst_start = start_ms + drift_ms + gap_ms;
+        for i in 0..swings {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            events.push((sign * fast_amp, burst_start + i as u64 * fast_step_ms));
+        }
+        (events, burst_start)
+    }
+
+    fn feed_timed(det: &mut ShakeDetector, events: &[(f32, u64)]) -> Option<u64> {
+        let mut triggered = None;
+        for &(dx, t) in events {
+            if det.push(dx, 0.0, t) && triggered.is_none() {
+                triggered = Some(t);
+            }
+        }
+        triggered
+    }
+
+    #[test]
+    fn slow_warmup_then_fast_burst_across_misaligned_buckets_800_dpi() {
+        // 800 DPI: slow drift (150 counts / 500 ms = 300 counts/s) sampled
+        // every 12 ms starting at t=...003 (off the 10 ms grid), then a
+        // +/-14 count (~1167 counts/s) burst at 12 ms. The drift tail and the
+        // first burst swing share one same-direction segment, so the burst's
+        // velocity must be measured over its fast suffix alone.
+        let (events, burst_start) =
+            slow_drift_then_burst(150, 500, 12, 10_003, 5, 14.0, 12, 5);
+        let mut det = default_detector();
+        let at = feed_timed(&mut det, &events).expect("follow-up fast burst must trigger");
+        assert_eq!(
+            at,
+            burst_start + 4 * 12,
+            "burst should only complete on its 5th swing"
+        );
+    }
+
+    #[test]
+    fn slow_warmup_then_fast_burst_across_misaligned_buckets_1600_dpi() {
+        // 1600 DPI: slow drift (250 counts / 480 ms = 521 counts/s) sampled
+        // off the 10 ms grid, then a +/-28 count (~2333 counts/s) burst.
+        let (events, burst_start) =
+            slow_drift_then_burst(250, 480, 12, 10_003, 5, 28.0, 12, 5);
+        let mut det = default_detector();
+        let at = feed_timed(&mut det, &events).expect("follow-up fast burst must trigger");
+        assert_eq!(
+            at,
+            burst_start + 4 * 12,
+            "burst should only complete on its 5th swing"
+        );
+    }
+
+    #[test]
+    fn slow_then_hard_wiggle_shortly_after_settle_rearms() {
+        // First shake triggers at t=1048 (5 swings every 12 ms from t=1000).
+        // Use a 600 ms cooldown so a stale trigger timestamp would still
+        // suppress a follow-up burst completing 553 ms after that trigger.
+        let sens = Sensitivity::default();
+        let mut det = ShakeDetector::with_cooldown(&sens, 600);
+        let first = alternating_x(5, 14.0);
+        assert_eq!(feed(&mut det, &first, 12, 1_000), Some(4));
+
+        // Main loop behavior at animation settle (t=1348, 300 ms after the
+        // trigger for a zero-hold animation): slow warm-up, then a hard burst.
+        let settle_ms = 1_348;
+        let (events, burst_start) =
+            slow_drift_then_burst(100, 200, 12, settle_ms, 5, 14.0, 12, 5);
+        let expected = burst_start + 4 * 12;
+        assert_eq!(expected, 1_601);
+        assert!(
+            expected - 1_048 < 600,
+            "follow-up burst must fall inside the original cooldown window"
+        );
+
+        // Control: clearing only the buckets (the old post-settle path) leaves
+        // the cooldown armed, so the same slow->hard wiggle is swallowed.
+        let mut stale = det.clone();
+        stale.reset();
+        assert_eq!(feed_timed(&mut stale, &events), None);
+
+        // Full re-arm: the follow-up slow-then-hard wiggle triggers cleanly.
+        det.reset_all();
+        let at = feed_timed(&mut det, &events).expect("follow-up wiggle after settle must trigger");
+        assert_eq!(at, expected);
+    }
+
+    #[test]
+    fn pure_slow_drift_remains_suppressed() {
+        // Monotonic slow drift: 300 counts over 1.2 s = 250 counts/s.
+        let (mut events, _) = slow_drift_then_burst(300, 1_200, 12, 10_003, 0, 0.0, 12, 0);
+        let mut det = default_detector();
+        assert_eq!(feed_timed(&mut det, &events), None);
+
+        // Slow left/right drift with real reversals but below min_velocity:
+        // 6 counts / 12 ms = 500 counts/s in each direction.
+        events.clear();
+        let mut t = 20_003u64;
+        for _ in 0..60 {
+            events.push((-6.0, t));
+            t += 12;
+        }
+        for _ in 0..60 {
+            events.push((6.0, t));
+            t += 12;
+        }
+        let mut det = default_detector();
+        assert_eq!(feed_timed(&mut det, &events), None);
     }
 
     // ---- diagnostics outcomes -------------------------------------------

@@ -41,17 +41,26 @@ smoothly enlarges the mouse cursor when you shake it in place — the macOS
 ### Shake detection
 
 Raw input arrives at up to 1000+ Hz where one event can be ~1 px, so deltas
-are first merged into 10 ms buckets (polling-rate agnostic). The bucket ring
-covers `window_ms` and is cut into runs of consecutive same-direction X
-motion. A pop triggers only when the **trailing run** has at least
-`min_reversals + 1` fast segments that **strictly alternate in direction**
-(a same-direction repeat split by a sub-threshold gap is not counted as a
-reversal), each fast enough on average (`min_velocity`), with each step at
-least `min_step_px`, and the whole path fits inside a `max_box_px` ×
-`max_box_px` bounding box. Sweeps, scrubbing back and forth across a
-timeline, slow circles, jitter and single flicks all fail at least one of
-those gates. After a trigger the buffer is cleared and a 350 ms detector
-cooldown plus a 200 ms post-animation guard apply.
+are first merged into 10 ms buckets (polling-rate agnostic); a direction
+reversal always starts a new bucket, even inside the same 10 ms window. The
+bucket ring covers `window_ms` and is cut into runs of consecutive
+same-direction X motion. Leading slow buckets in a same-direction run are
+trimmed before speed and path checks, so a slow drift or warm-up followed by a
+hard burst is judged on the fast suffix and cannot dilute the burst's velocity
+or inflate its bounding box. A pop triggers only when the **trailing run** has
+at least `min_reversals + 1` fast segments that **strictly alternate in
+direction** (a same-direction repeat split by a sub-threshold gap is not
+counted as a reversal), each fast enough on average (`min_velocity`), with each
+step at least `min_step_px`, and the whole path fits inside a `max_box_px` ×
+`max_box_px` bounding box. Sweeps, scrubbing back and forth across a timeline,
+slow circles, jitter, pure slow drift and single flicks all fail at least one
+of those gates. After a trigger the buffer is cleared and a 350 ms detector
+cooldown applies, plus a 200 ms guard after an animation settles. Animation
+settle, rejected triggers (post-animation guard, `arrow_only_pop` filter,
+suppression, failed start) and pause/resume call a full re-arm
+(`reset_all`) that clears both buffered motion and the cooldown, so a new
+slow-then-hard wiggle shortly after a pop cannot be silently swallowed as
+`Cooldown`.
 
 Raw input is reported in device counts (mickeys), independent of the Windows
 pointer-speed setting. The v2 defaults are sized for realistic 800–1600 DPI
@@ -95,9 +104,11 @@ active is treated as non-arrow:
   any other visible non-arrow handle → **Other** (skipped).
 * Hidden cursor / unreadable `GetCursorInfo` → **Unavailable** (skipped).
 
-A skipped trigger is logged under `--debug` and does not start an animation,
+A skipped trigger is logged under `--debug`, does not start an animation,
 does not arm the post-animation guard, and does not reset the animation
-clock. Set `arrow_only_pop = false` to restore popping on every cursor kind.
+clock; it fully re-arms the detector (clears buffered motion and cooldown) so
+a following valid burst is evaluated fresh. Set `arrow_only_pop = false` to
+restore popping on every cursor kind.
 **Test Pop** deliberately bypasses this filter (as it bypasses shake,
 suppression, pause and the guard) so the overlay pipeline can always be
 exercised on demand.
@@ -258,27 +269,31 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
 
 ## Verification Status
 
-* `cargo test` — 73 passed, 0 failed, 0 ignored (config defaults +
+* `cargo test` — 77 passed, 0 failed, 0 ignored (config defaults +
   generation/parsing/sanitizing + legacy `hold_ms = 450` → `100` migration
   without rewriting old files + custom `hold_ms` preservation (v1/v2/v3/v4)
   + v1→v2 threshold migration + v2 no-rewrite/custom preservation + v3/v4
   `arrow_only_pop` round-trip in temp dirs, realistic 800/1600 DPI wiggles at
-  125/500/1000 Hz polling, trigger/non-trigger cases, alternation
-  false-positive guard, rejection outcomes, suppression state mapping incl.
-  `QUNS_BUSY` allowed, overlay math/critically damped spring timeline/faster
-  400 ms default settle/no-snap boundary/no-tail checks, `IDC_HAND` /
-  `IDC_IBEAM` / `IDC_WAIT` / hidden-cursor filtering with `arrow_only_pop`
-  on and off, vector-arrow cache reuse, vector-arrow checks, in-memory GDI
-  custom alpha cursor extraction, legacy 24bpp/zero-alpha AND-mask
-  extraction, standard `IDC_ARROW` handle snapshot, empty/unreadable cursor
-  fallback, raw-input flag/header/queue checks, tray menu id mapping,
-  debug-disabled no-op).
+  125/500/1000 Hz polling, trigger/non-trigger cases, slow warm-up → fast
+  burst at misaligned 10 ms bucket boundaries (800/1600 DPI), post-settle
+  re-arm inside the original cooldown, pure slow drift suppression,
+  alternation false-positive guard, rejection outcomes, suppression state
+  mapping incl. `QUNS_BUSY` allowed, overlay math/critically damped spring
+  timeline/faster 400 ms default settle/no-snap boundary/no-tail checks,
+  `IDC_HAND` / `IDC_IBEAM` / `IDC_WAIT` / hidden-cursor filtering with
+  `arrow_only_pop` on and off, vector-arrow cache reuse, vector-arrow checks,
+  in-memory GDI custom alpha cursor extraction, legacy 24bpp/zero-alpha
+  AND-mask extraction, standard `IDC_ARROW` handle snapshot,
+  empty/unreadable cursor fallback, raw-input flag/header/queue checks, tray
+  menu id mapping, debug-disabled no-op).
 * `cargo build --release` — succeeds with zero warnings; `cursorpop.exe`
-  is **525,824 bytes (513.5 KB / 0.50 MB)**, SHA-256
-  `CCC4290AB8091F99D3CB86EAFE8006081E8541C4F9BDA26ECB4B1C4E6989AC34`.
+  is **526,336 bytes (514.0 KB / 0.50 MB)**, SHA-256
+  `F1C4CB4AC03777B3FCE57603EFC3C3CBE5C83664EA765C1C2F728DED31CE8129`.
 * `devkit.check()` and `devkit.audit()` results are recorded in the handoff
   for this change.
-* The rebuilt exe was **not** launched for this polish/filter pass (no
+* A running instance (PID 24348, started from `target\release`) was stopped
+  with the user's explicit approval to unlock the release binary; the rebuilt
+  exe was **not** launched for this detector boundary/re-arm pass (no
   `cursorpop` process started, no live debug log written).
 
 Not verified (the exe was deliberately not launched):

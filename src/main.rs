@@ -331,6 +331,9 @@ fn run() {
                                     "shake: trigger ignored - inside {RETRIGGER_GUARD_MS} ms post-animation guard ({} ms since last finish)",
                                     now.saturating_sub(last_anim_end_ms)
                                 );
+                                // Re-arm so the next valid burst is not
+                                // swallowed by a stale cooldown/consumed run.
+                                detector.reset_all();
                                 return;
                             }
                             // arrow_only_pop: skip link hands, text I-beams,
@@ -343,16 +346,19 @@ fn run() {
                                     cfg.arrow_only_pop,
                                     kind
                                 );
+                                detector.reset_all();
                                 return;
                             }
                             let report = suppress::inspect(&cfg.ignore_apps);
                             dlog!("suppress: {}", report.describe());
                             if report.reason.is_some() {
                                 dlog!("shake: trigger SUPPRESSED by {:?}", report.reason);
+                                detector.reset_all();
                                 return;
                             }
                             if !start_pop(&cfg, now, &mut animator) {
                                 last_anim_end_ms = now;
+                                detector.reset_all();
                             }
                         });
                     } else {
@@ -446,7 +452,10 @@ fn run() {
                     // zero idle allocation, with no timer to kill.
                     animator = None;
                     last_anim_end_ms = GetTickCount64();
-                    detector.reset();
+                    // Re-arm completely: clearing buckets plus any leftover
+                    // detector cooldown lets a new wiggle shortly after the
+                    // pop settles trigger instead of returning Cooldown.
+                    detector.reset_all();
                     dlog!(
                         "anim: animation settled - overlay destroyed and high-res pacer dropped (no timer at idle)"
                     );
