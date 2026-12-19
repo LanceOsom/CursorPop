@@ -31,10 +31,10 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorInfo, GetCursorPos, GetIconInfo,
-    LoadCursorW, RegisterClassW, SetWindowPos, ShowWindow, UpdateLayeredWindow, CURSORINFO,
-    CURSOR_SHOWING, HCURSOR, HWND_TOPMOST, ICONINFO, IDC_ARROW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    RegisterClassW, SetWindowPos, ShowWindow, UpdateLayeredWindow, CURSORINFO, CURSOR_SHOWING,
+    HCURSOR, HWND_TOPMOST, ICONINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
+    ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::dlog;
@@ -61,8 +61,9 @@ pub enum CursorImage {
         hotspot_y: i32,
         pixels: Vec<u32>,
     },
-    /// Crisp vector arrow used for the standard arrow and as the fallback
-    /// when the system bitmap cannot be read or has an unsupported format.
+    /// Crisp vector arrow used only as the fallback when the cursor bitmap
+    /// cannot be read, is empty (fully transparent), or has an unsupported
+    /// format.
     VectorArrow {
         base_w: u32,
         base_h: u32,
@@ -72,6 +73,16 @@ pub enum CursorImage {
 }
 
 impl CursorImage {
+    /// True when a bitmap snapshot has no visible pixels (every pixel fully
+    /// transparent). Such a snapshot is treated as a failed capture so the
+    /// caller can show the vector arrow instead of an invisible overlay.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            CursorImage::Bitmap { pixels, .. } => pixels.iter().all(|&p| p == 0),
+            CursorImage::VectorArrow { .. } => false,
+        }
+    }
+
     /// Logical size of the cursor at 1.0x.
     pub fn base_size(&self) -> (u32, u32) {
         match self {
@@ -119,8 +130,6 @@ pub fn capture_cursor_image() -> CursorImage {
 }
 
 unsafe fn capture_cursor_image_inner() -> CursorImage {
-    let standard_arrow = LoadCursorW(null_mut(), IDC_ARROW);
-
     let mut ci: CURSORINFO = zeroed();
     ci.cbSize = size_of::<CURSORINFO>() as u32;
     if GetCursorInfo(&mut ci) == 0 {
@@ -139,38 +148,60 @@ unsafe fn capture_cursor_image_inner() -> CursorImage {
         return CursorImage::fallback_arrow();
     }
 
-    if !standard_arrow.is_null() && ci.hCursor == standard_arrow {
-        // Standard arrow: keep the system cursor's real pixel size (DPI and
-        // accessibility cursor sizing) but draw it as crisp vector art.
-        return match icon_dims_and_cleanup(ci.hCursor) {
-            Some((w, h)) => {
-                dlog!("cursor: standard arrow (IDC_ARROW) {w}x{h} -> vector arrow");
-                CursorImage::vector_arrow(w, h)
-            }
-            None => {
-                dlog!("cursor: standard arrow dimensions unreadable -> fallback vector arrow 32x32");
-                CursorImage::fallback_arrow()
-            }
-        };
-    }
+    // Always try the real bitmap first, even when `hCursor` equals the
+    // standard IDC_ARROW handle. With a custom Windows cursor scheme active,
+    // LoadCursorW(NULL, IDC_ARROW) returns the scheme's arrow, so the old
+    // handle-equality shortcut threw away the custom artwork and drew the
+    // built-in vector arrow instead. GetIconInfo + GetDIBits reads whatever
+    // cursor is actually active; the vector arrow is only a fallback.
+    cursor_image_from_handle(ci.hCursor)
+}
 
-    match snapshot_cursor(ci.hCursor) {
-        Some(img) => {
+/// Resolve an active cursor handle into a `CursorImage`.
+///
+/// Order of preference:
+/// 1. Real bitmap snapshot of `hcursor` (`GetIconInfo` + `GetDIBits`, 32-bit
+///    premultiplied BGRA using the alpha channel or AND mask).
+/// 2. Vector arrow sized to the cursor's reported dimensions, when the
+///    bitmap is unreadable, unsupported (e.g. monochrome) or empty.
+/// 3. Default 32x32 vector arrow.
+unsafe fn cursor_image_from_handle(hcursor: HCURSOR) -> CursorImage {
+    match snapshot_cursor(hcursor) {
+        Some(img) if !img.is_empty() => {
             let (bw, bh) = img.base_size();
             let (hx, hy) = img.hotspot();
             dlog!(
-                "cursor: custom cursor hCursor=0x{:X} -> bitmap {bw}x{bh} hotspot=({hx},{hy})",
-                ci.hCursor as usize
+                "cursor: active cursor hCursor=0x{:X} -> bitmap {bw}x{bh} hotspot=({hx},{hy})",
+                hcursor as usize
             );
             img
         }
+        Some(_) => {
+            dlog!(
+                "cursor: snapshot of hCursor=0x{:X} is empty (fully transparent) -> vector arrow fallback",
+                hcursor as usize
+            );
+            fallback_for_cursor(hcursor)
+        }
         None => {
             dlog!(
-                "cursor: custom cursor hCursor=0x{:X} unsupported/unreadable -> fallback vector arrow 32x32",
-                ci.hCursor as usize
+                "cursor: snapshot of hCursor=0x{:X} failed/unsupported -> vector arrow fallback",
+                hcursor as usize
             );
-            CursorImage::fallback_arrow()
+            fallback_for_cursor(hcursor)
         }
+    }
+}
+
+/// Vector-arrow fallback, sized from the cursor's reported bitmap dimensions
+/// when available (DPI / accessibility cursor sizing) and 32x32 otherwise.
+unsafe fn fallback_for_cursor(hcursor: HCURSOR) -> CursorImage {
+    match icon_dims_and_cleanup(hcursor) {
+        Some((w, h)) => {
+            dlog!("cursor: fallback vector arrow sized to {w}x{h}");
+            CursorImage::vector_arrow(w, h)
+        }
+        None => CursorImage::fallback_arrow(),
     }
 }
 
@@ -237,10 +268,20 @@ unsafe fn snapshot_cursor(hcursor: HCURSOR) -> Option<CursorImage> {
         );
         return None;
     }
+    // GetIconInfo returns copies of the cursor bitmaps; free them on return.
     let _guard = IconBitmaps {
         color: ii.hbmColor,
         mask: ii.hbmMask,
     };
+    snapshot_icon_info(&ii)
+}
+
+/// Extract a bitmap snapshot from `ICONINFO`-owned GDI bitmaps. The caller
+/// retains ownership of the handles in `ii`; this only reads them. Shared by
+/// [`snapshot_cursor`] and by tests that build color/mask DIB pairs directly
+/// (including 24bpp and zero-alpha cursors whose transparency comes from the
+/// AND mask).
+unsafe fn snapshot_icon_info(ii: &ICONINFO) -> Option<CursorImage> {
     if ii.hbmColor.is_null() {
         // Monochrome cursor (no color bitmap): use the fallback.
         dlog!("cursor: monochrome cursor (hbmColor is null)");
@@ -275,9 +316,65 @@ unsafe fn snapshot_cursor(hcursor: HCURSOR) -> Option<CursorImage> {
         );
         return None;
     }
-    let result = extract_cursor_pixels(hdc, &ii, w, h, bpp);
+    let result = extract_cursor_pixels(hdc, ii, w, h, bpp);
     ReleaseDC(null_mut(), hdc);
     result
+}
+
+/// True when the color bitmap carries a usable alpha channel. Windows treats
+/// a 32bpp cursor as alpha-blended only when at least one alpha byte is
+/// non-zero; an all-zero alpha byte means the 1bpp AND mask supplies
+/// transparency (as it does for 24bpp cursors).
+fn uses_alpha_channel(src_bpp: u16, raw: &[u32]) -> bool {
+    src_bpp == 32 && raw.iter().any(|&p| (p >> 24) != 0)
+}
+
+/// Pure conversion of a cursor's color bitmap (+ optional AND mask) into a
+/// premultiplied BGRA [`CursorImage::Bitmap`].
+///
+/// `raw` is top-down `0xAARRGGBB` pixels as produced by `GetDIBits` into a
+/// 32bpp top-down DIB; `mask` is the 1bpp AND mask (`true` = transparent)
+/// required when [`uses_alpha_channel`] is false. Returns `None` on size
+/// mismatch or when mask-based transparency is needed but no mask is given.
+fn build_cursor_bitmap(
+    w: u32,
+    h: u32,
+    src_bpp: u16,
+    hotspot_x: i32,
+    hotspot_y: i32,
+    raw: &[u32],
+    mask: Option<&[bool]>,
+) -> Option<CursorImage> {
+    let count = (w as usize).checked_mul(h as usize)?;
+    if w == 0 || h == 0 || count == 0 || raw.len() < count {
+        return None;
+    }
+    let raw = &raw[..count];
+    let pixels: Vec<u32> = if uses_alpha_channel(src_bpp, raw) {
+        raw.iter().map(|&p| premultiply(p)).collect()
+    } else {
+        let mask = mask?;
+        if mask.len() < count {
+            return None;
+        }
+        raw.iter()
+            .zip(mask.iter())
+            .map(|(&p, &is_transparent)| {
+                if is_transparent {
+                    0
+                } else {
+                    0xFF00_0000 | (p & 0x00FF_FFFF)
+                }
+            })
+            .collect()
+    };
+    Some(CursorImage::Bitmap {
+        width: w,
+        height: h,
+        hotspot_x,
+        hotspot_y,
+        pixels,
+    })
 }
 
 unsafe fn extract_cursor_pixels(
@@ -306,36 +403,31 @@ unsafe fn extract_cursor_pixels(
 
     // Windows rule: a 32bpp cursor with any non-zero alpha byte uses that
     // alpha channel; otherwise the AND mask supplies transparency.
-    let has_alpha = src_bpp == 32 && raw.iter().any(|&p| (p >> 24) != 0);
-    let pixels: Vec<u32> = if has_alpha {
-        raw.iter().map(|&p| premultiply(p)).collect()
+    let has_alpha = uses_alpha_channel(src_bpp, &raw);
+    let transparent = if has_alpha {
+        None
     } else {
-        let transparent = read_and_mask(hdc, ii.hbmMask, w, h)?;
-        raw.iter()
-            .zip(transparent.iter())
-            .map(|(&p, &is_transparent)| {
-                if is_transparent {
-                    0
-                } else {
-                    0xFF00_0000 | (p & 0x00FF_FFFF)
-                }
-            })
-            .collect()
+        Some(read_and_mask(hdc, ii.hbmMask, w, h)?)
     };
 
-    dlog!(
-        "cursor: extracted {w}x{h} src_bpp={src_bpp} transparency={} hotspot=({},{})",
-        if has_alpha { "alpha channel" } else { "AND mask" },
-        ii.xHotspot,
-        ii.yHotspot
+    let image = build_cursor_bitmap(
+        w,
+        h,
+        src_bpp,
+        ii.xHotspot as i32,
+        ii.yHotspot as i32,
+        &raw,
+        transparent.as_deref(),
     );
-    Some(CursorImage::Bitmap {
-        width: w,
-        height: h,
-        hotspot_x: ii.xHotspot as i32,
-        hotspot_y: ii.yHotspot as i32,
-        pixels,
-    })
+    if image.is_some() {
+        dlog!(
+            "cursor: extracted {w}x{h} src_bpp={src_bpp} transparency={} hotspot=({},{})",
+            if has_alpha { "alpha channel" } else { "AND mask" },
+            ii.xHotspot,
+            ii.yHotspot
+        );
+    }
+    image
 }
 
 /// Read a 1bpp monochrome AND mask as one `true` (transparent) flag per pixel.
@@ -1091,6 +1183,405 @@ mod tests {
     }
     fn blue(p: u32) -> u32 {
         p & 0xFF
+    }
+
+    // ---- custom cursor snapshot helpers (in-memory GDI only) ------------
+
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, DIB_RGB_COLORS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateIconIndirect, DestroyIcon, LoadCursorW, HICON, IDC_ARROW,
+    };
+
+    /// A custom cursor created entirely in memory (no files, no registry, no
+    /// `%APPDATA%`), destroyed on drop.
+    struct TestCursor {
+        handle: HCURSOR,
+    }
+
+    impl Drop for TestCursor {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    DestroyIcon(self.handle as HICON);
+                }
+            }
+        }
+    }
+
+    /// Top-down 32bpp DIB section filled with `pixels`.
+    unsafe fn make_color_dib(w: u32, h: u32, pixels: &[u32]) -> (HDC, HBITMAP) {
+        assert_eq!(pixels.len(), (w * h) as usize);
+        let dc = CreateCompatibleDC(null_mut());
+        assert!(!dc.is_null());
+        let bmi = dib_info(w, h, 32);
+        let mut bits: *mut c_void = null_mut();
+        let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        assert!(!bmp.is_null() && !bits.is_null());
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u32, pixels.len());
+        (dc, bmp)
+    }
+
+    /// Top-down 1bpp DIB section holding an AND mask (`true` = transparent).
+    unsafe fn make_mask_dib(w: u32, h: u32, mask: &[bool]) -> (HDC, HBITMAP) {
+        assert_eq!(mask.len(), (w * h) as usize);
+        let dc = CreateCompatibleDC(null_mut());
+        assert!(!dc.is_null());
+        let bmi = dib_info(w, h, 1);
+        let mut bits: *mut c_void = null_mut();
+        let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        assert!(!bmp.is_null() && !bits.is_null());
+        let stride = (((w + 31) / 32) * 4) as usize;
+        let buf = bits as *mut u8;
+        for i in 0..stride * h as usize {
+            *buf.add(i) = 0;
+        }
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                if mask[y * w as usize + x] {
+                    *buf.add(y * stride + x / 8) |= 1 << (7 - (x % 8));
+                }
+            }
+        }
+        (dc, bmp)
+    }
+
+    /// Top-down 24bpp DIB section (no alpha channel) holding `argb` colors.
+    unsafe fn make_color_dib_24(w: u32, h: u32, argb: &[u32]) -> (HDC, HBITMAP) {
+        assert_eq!(argb.len(), (w * h) as usize);
+        let dc = CreateCompatibleDC(null_mut());
+        assert!(!dc.is_null());
+        let bmi = dib_info(w, h, 24);
+        let mut bits: *mut c_void = null_mut();
+        let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        assert!(!bmp.is_null() && !bits.is_null());
+        let stride = (((w * 3 + 3) / 4) * 4) as usize;
+        let buf = bits as *mut u8;
+        for i in 0..stride * h as usize {
+            *buf.add(i) = 0;
+        }
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let c = argb[y * w as usize + x];
+                let o = y * stride + x * 3;
+                *buf.add(o) = (c & 0xFF) as u8;
+                *buf.add(o + 1) = ((c >> 8) & 0xFF) as u8;
+                *buf.add(o + 2) = ((c >> 16) & 0xFF) as u8;
+            }
+        }
+        (dc, bmp)
+    }
+
+    /// Build a custom color cursor through `CreateIconIndirect`.
+    fn custom_cursor(
+        w: u32,
+        h: u32,
+        hotspot: (u32, u32),
+        argb: &[u32],
+        transparent_mask: &[bool],
+    ) -> TestCursor {
+        unsafe {
+            let (color_dc, color_bmp) = make_color_dib(w, h, argb);
+            let (mask_dc, mask_bmp) = make_mask_dib(w, h, transparent_mask);
+            let ii = ICONINFO {
+                fIcon: 0, // cursor
+                xHotspot: hotspot.0,
+                yHotspot: hotspot.1,
+                hbmMask: mask_bmp,
+                hbmColor: color_bmp,
+            };
+            let hicon = CreateIconIndirect(&ii);
+            let err = io::Error::last_os_error();
+            // CreateIconIndirect copies the bitmaps; free our sources.
+            DeleteObject(color_bmp);
+            DeleteDC(color_dc);
+            DeleteObject(mask_bmp);
+            DeleteDC(mask_dc);
+            assert!(!hicon.is_null(), "CreateIconIndirect failed: {err}");
+            TestCursor {
+                handle: hicon as HCURSOR,
+            }
+        }
+    }
+
+    // ---- custom cursor extraction / fallback -----------------------------
+
+    #[test]
+    fn custom_alpha_cursor_is_extracted_as_premultiplied_bitmap() {
+        let (w, h) = (8u32, 8u32);
+        let mut argb = vec![0u32; (w * h) as usize];
+        argb[0] = 0xFFFF_0000; // opaque red
+        argb[1] = 0x8010_2030; // semi-transparent custom color
+        argb[8] = 0xFF00_FF00; // opaque green (row 1, col 0)
+        // Mask is all zero (opaque); the alpha channel must win.
+        let mask = vec![false; (w * h) as usize];
+        let cur = custom_cursor(w, h, (2, 5), &argb, &mask);
+
+        let img = unsafe { snapshot_cursor(cur.handle) }
+            .expect("a custom themed arrow cursor must snapshot via GetIconInfo/GetDIBits");
+        match &img {
+            CursorImage::Bitmap {
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                pixels,
+            } => {
+                assert_eq!((*width, *height), (w, h));
+                assert_eq!((*hotspot_x, *hotspot_y), (2, 5));
+                assert_eq!(pixels.len(), (w * h) as usize);
+                assert_eq!(pixels[0], premultiply(0xFFFF_0000));
+                assert_eq!(pixels[1], premultiply(0x8010_2030));
+                assert_eq!(pixels[8], premultiply(0xFF00_FF00));
+                assert_eq!(pixels[2], 0, "untouched pixels are transparent");
+                assert!(pixels[1] >> 24 == 0x80);
+                assert!(red(pixels[1]) <= alpha(pixels[1]));
+            }
+            other => panic!("expected bitmap snapshot, got {other:?}"),
+        }
+        assert!(!img.is_empty());
+
+        // Full handle-resolution path must also return the bitmap, never the
+        // built-in vector arrow (the regression reported with custom themes).
+        let resolved = unsafe { cursor_image_from_handle(cur.handle) };
+        assert!(
+            matches!(resolved, CursorImage::Bitmap { .. }),
+            "custom cursor must not be short-circuited to the vector arrow: {resolved:?}"
+        );
+        assert_eq!(resolved, img);
+    }
+
+    #[test]
+    fn legacy_cursor_without_alpha_channel_uses_and_mask_transparency() {
+        // 24bpp color bitmap (legacy .cur / many custom themes): there is no
+        // alpha channel, so transparency comes from the 1bpp AND mask. This
+        // exercises the real GetDIBits + read_and_mask path on handmade DIBs.
+        let (w, h) = (8u32, 8u32);
+        let mut argb = vec![0u32; (w * h) as usize];
+        argb[0] = 0x00FF_0000; // red -> masked off (transparent)
+        argb[1] = 0x0000_FF00; // green -> opaque via AND mask
+        argb[2] = 0x0000_00FF; // blue -> opaque via AND mask
+        argb[8] = 0x00FF_FFFF; // white -> masked off (transparent)
+        let mut mask = vec![false; (w * h) as usize];
+        mask[0] = true;
+        mask[3] = true; // unused pixel masked off too
+        mask[8] = true;
+
+        unsafe {
+            let (color_dc, color_bmp) = make_color_dib_24(w, h, &argb);
+            let (mask_dc, mask_bmp) = make_mask_dib(w, h, &mask);
+            let ii = ICONINFO {
+                fIcon: 0,
+                xHotspot: 1,
+                yHotspot: 3,
+                hbmMask: mask_bmp,
+                hbmColor: color_bmp,
+            };
+            let img = snapshot_icon_info(&ii).expect("AND-mask cursor must snapshot");
+            DeleteObject(color_bmp);
+            DeleteDC(color_dc);
+            DeleteObject(mask_bmp);
+            DeleteDC(mask_dc);
+
+            match &img {
+                CursorImage::Bitmap {
+                    width,
+                    height,
+                    hotspot_x,
+                    hotspot_y,
+                    pixels,
+                } => {
+                    assert_eq!((*width, *height), (w, h));
+                    assert_eq!((*hotspot_x, *hotspot_y), (1, 3));
+                    assert_eq!(pixels[0], 0, "AND-masked pixel must be transparent");
+                    assert_eq!(pixels[1], 0xFF00_FF00, "green with opaque alpha");
+                    assert_eq!(pixels[2], 0xFF00_00FF, "blue with opaque alpha");
+                    assert_eq!(pixels[8], 0, "row-1 masked pixel must be transparent");
+                    assert_eq!(pixels[3], 0);
+                }
+                other => panic!("expected bitmap snapshot, got {other:?}"),
+            }
+            assert!(!img.is_empty());
+        }
+
+        // 32bpp color bitmap whose alpha bytes are all zero: Windows treats it
+        // as non-alpha and falls back to the AND mask too.
+        let mut zero_alpha = argb.clone();
+        for p in &mut zero_alpha {
+            *p &= 0x00FF_FFFF;
+        }
+        unsafe {
+            let (color_dc, color_bmp) = make_color_dib(w, h, &zero_alpha);
+            let (mask_dc, mask_bmp) = make_mask_dib(w, h, &mask);
+            let ii = ICONINFO {
+                fIcon: 0,
+                xHotspot: 4,
+                yHotspot: 6,
+                hbmMask: mask_bmp,
+                hbmColor: color_bmp,
+            };
+            let img = snapshot_icon_info(&ii).expect("zero-alpha cursor must use AND mask");
+            DeleteObject(color_bmp);
+            DeleteDC(color_dc);
+            DeleteObject(mask_bmp);
+            DeleteDC(mask_dc);
+            match &img {
+                CursorImage::Bitmap {
+                    hotspot_x,
+                    hotspot_y,
+                    pixels,
+                    ..
+                } => {
+                    assert_eq!((*hotspot_x, *hotspot_y), (4, 6));
+                    assert_eq!(pixels[0], 0);
+                    assert_eq!(pixels[1], 0xFF00_FF00);
+                    assert_eq!(pixels[2], 0xFF00_00FF);
+                    assert_eq!(pixels[8], 0);
+                }
+                other => panic!("expected bitmap snapshot, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn fully_transparent_cursor_falls_back_to_vector_arrow() {
+        // A cursor whose extracted bitmap is empty (all alpha zero + all AND
+        // mask bits transparent) must fall back instead of showing nothing.
+        // CreateIconIndirect stores the inverse of the supplied 1bpp mask
+        // (1 = transparent in the stored AND mask), so an all-zero supplied
+        // mask produces an all-transparent cursor.
+        let (w, h) = (8u32, 8u32);
+        let argb = vec![0u32; (w * h) as usize];
+        let mask = vec![false; (w * h) as usize];
+        let cur = custom_cursor(w, h, (0, 0), &argb, &mask);
+
+        let snapshot = unsafe { snapshot_cursor(cur.handle) }.expect("snapshot still succeeds");
+        assert!(snapshot.is_empty(), "all-transparent pixels are an empty image");
+
+        let resolved = unsafe { cursor_image_from_handle(cur.handle) };
+        match resolved {
+            CursorImage::VectorArrow {
+                base_w,
+                base_h,
+                hotspot_x,
+                hotspot_y,
+            } => {
+                assert_eq!((base_w, base_h), (w, h), "fallback matches cursor size");
+                let expect = CursorImage::vector_arrow(w, h);
+                assert_eq!((hotspot_x, hotspot_y), expect.hotspot());
+            }
+            other => panic!("empty cursor must fall back to VectorArrow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn standard_arrow_handle_resolves_to_bitmap_not_vector_shortcut() {
+        // Regression: a custom Windows cursor scheme can resolve
+        // LoadCursorW(NULL, IDC_ARROW) to the themed artwork. The handle must
+        // be snapshotted like any other cursor, not short-circuited on handle
+        // equality with IDC_ARROW.
+        unsafe {
+            let arrow = LoadCursorW(null_mut(), IDC_ARROW);
+            assert!(!arrow.is_null());
+            let snapshot = snapshot_cursor(arrow)
+                .expect("the active system arrow should be capturable via GetIconInfo/GetDIBits");
+            assert!(!snapshot.is_empty());
+            let resolved = cursor_image_from_handle(arrow);
+            assert!(
+                matches!(resolved, CursorImage::Bitmap { .. }),
+                "IDC_ARROW handle must yield its bitmap snapshot, got {resolved:?}"
+            );
+            assert_eq!(resolved, snapshot);
+        }
+    }
+
+    #[test]
+    fn unreadable_cursor_falls_back_to_default_vector_arrow() {
+        // Null/invalid handle: capture fails, fallback is the 32x32 vector.
+        let resolved = unsafe { cursor_image_from_handle(null_mut()) };
+        match resolved {
+            CursorImage::VectorArrow {
+                base_w,
+                base_h,
+                hotspot_x,
+                hotspot_y,
+            } => {
+                assert_eq!((base_w, base_h), (32, 32));
+                let expect = CursorImage::fallback_arrow();
+                assert_eq!((hotspot_x, hotspot_y), expect.hotspot());
+            }
+            other => panic!("unreadable cursor must fall back to VectorArrow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_cursor_bitmap_handles_alpha_24bit_and_mismatches() {
+        // 32bpp with alpha: premultiplied, mask ignored.
+        let raw = [0x80FF_FFFFu32, 0x0000_0000, 0xFFFF_0000, 0x7F00_00FF];
+        let mask = [true, true, true, true];
+        match build_cursor_bitmap(2, 2, 32, 4, 6, &raw, Some(&mask)).unwrap() {
+            CursorImage::Bitmap {
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                pixels,
+            } => {
+                assert_eq!((width, height), (2, 2));
+                assert_eq!((hotspot_x, hotspot_y), (4, 6));
+                let expected: Vec<u32> = raw.iter().map(|&p| premultiply(p)).collect();
+                assert_eq!(pixels, expected);
+                assert_eq!(pixels[0], premultiply(0x80FF_FFFF));
+                assert_eq!(pixels[1], 0);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // 24bpp (no alpha channel possible): AND mask supplies transparency.
+        let raw24 = [0x0011_2233u32, 0x0044_5566, 0x0077_8899, 0x00AA_BBCC];
+        let mask24 = [true, false, false, true];
+        match build_cursor_bitmap(2, 2, 24, 0, 0, &raw24, Some(&mask24)).unwrap() {
+            CursorImage::Bitmap { pixels, .. } => {
+                assert_eq!(pixels, vec![0, 0xFF44_5566, 0xFF77_8899, 0]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // 32bpp with all-zero alpha also uses the AND mask.
+        match build_cursor_bitmap(2, 2, 32, 0, 0, &raw24, Some(&mask24)).unwrap() {
+            CursorImage::Bitmap { pixels, .. } => {
+                assert_eq!(pixels, vec![0, 0xFF44_5566, 0xFF77_8899, 0]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Mask-based transparency requires a mask of the right length.
+        assert!(build_cursor_bitmap(2, 2, 24, 0, 0, &raw24, None).is_none());
+        assert!(build_cursor_bitmap(2, 2, 24, 0, 0, &raw24, Some(&[true; 3])).is_none());
+        // Buffer too small / zero dimensions / alpha cursor does not need mask.
+        assert!(build_cursor_bitmap(2, 2, 32, 0, 0, &raw[..3], None).is_none());
+        assert!(build_cursor_bitmap(0, 2, 32, 0, 0, &[], None).is_none());
+        assert!(build_cursor_bitmap(2, 2, 32, 0, 0, &raw, None).is_some());
+    }
+
+    #[test]
+    fn alpha_channel_detection_and_empty_image_predicate() {
+        assert!(uses_alpha_channel(32, &[0x0000_0000, 0x0100_0000]));
+        assert!(!uses_alpha_channel(32, &[0x0000_0000, 0x00FF_FFFF]));
+        assert!(
+            !uses_alpha_channel(24, &[0xFF00_0000]),
+            "24bpp has no alpha channel"
+        );
+
+        let empty = build_cursor_bitmap(2, 1, 32, 0, 0, &[0, 0], Some(&[true, true])).unwrap();
+        assert!(empty.is_empty());
+        let non_empty = build_cursor_bitmap(2, 1, 32, 0, 0, &[0, 0xFF00_0000], None).unwrap();
+        assert!(!non_empty.is_empty());
+        assert!(
+            !CursorImage::fallback_arrow().is_empty(),
+            "vector arrow is always drawable"
+        );
     }
 
     #[test]

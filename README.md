@@ -86,14 +86,21 @@ instead of snapping in the final frame. Frames are driven by a `WM_TIMER`
 
 ### Cursor image
 
-1. If the active cursor is the standard arrow, a crisp vector arrow is drawn
-   at the real cursor's pixel size (respecting DPI / accessibility cursor size).
-2. Any other cursor: `GetCursorInfo` + `GetIconInfo`, `GetDIBits` to 32bpp
-   BGRA, alpha channel if present, otherwise the 1bpp AND mask, then
-   premultiplied and bilinearly upscaled.
-3. If extraction fails or the format is unsupported (monochrome cursor,
-   unreadable mask, bit depth other than 24/32), a 3x3-supersampled white
-   arrow with a dark outline is rendered instead — never a black box.
+Always read the active cursor's own bitmap first — including when `hCursor`
+equals the standard `IDC_ARROW` handle, because a custom Windows cursor scheme
+resolves that handle to themed artwork:
+
+1. `GetCursorInfo` + `GetIconInfo`, `GetDIBits` to 32bpp BGRA, alpha channel if
+   present, otherwise the 1bpp AND mask, then premultiplied and bilinearly
+   upscaled. This preserves custom cursor themes, I-beams, hands, resize arrows
+   and app cursors.
+2. If extraction fails or the format is unsupported (monochrome cursor,
+   unreadable mask, bit depth other than 24/32), dimensions are read from the
+   handle and a 3x3-supersampled white vector arrow with a dark outline is
+   rendered at that size (32x32 if dimensions are unreadable).
+3. If extraction succeeds but every pixel is fully transparent, the snapshot
+   is treated as empty and the same vector-arrow fallback is used — never a
+   black box or an invisible overlay.
 
 ## Diagnostics
 
@@ -120,8 +127,8 @@ Without the flag nothing is opened or written. The trace records:
 * suppression: sampled state/foreground/verdict on startup, once per second
   while the mouse moves (logged on change or heartbeat), and re-checked at
   every trigger;
-* overlay: cursor capture kind (vector arrow dimensions, bitmap dimensions +
-  hotspot + transparency source, or fallback), `Animator::start` and
+* overlay: cursor capture path (bitmap dimensions + hotspot + transparency
+  source, empty snapshot, or vector-arrow fallback), `Animator::start` and
   `Overlay::new` failures, `GetCursorPos` / `GetDC` failures,
   `UpdateLayeredWindow` success and failures with `GetLastError`, the first
   `ShowWindow(SW_SHOWNOACTIVATE)` call, per-frame failures, `SetTimer` errors
@@ -189,19 +196,20 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
 
 Verified in this session:
 
-* `cargo test` — 57 passed, 0 failed, 0 ignored (config defaults +
+* `cargo test` — 64 passed, 0 failed, 0 ignored (config defaults +
   generation/parsing/sanitizing + v1→v2 migration and v2 preservation in
   temp dirs, realistic 800/1600 DPI wiggles at 125/500/1000 Hz polling,
   trigger/non-trigger cases, alternation false-positive guard, rejection
   outcomes, suppression state mapping incl. `QUNS_BUSY` allowed, overlay
-  math/timeline/vector-arrow checks, raw-input flag/header/queue checks,
-  tray menu id mapping, debug-disabled no-op).
+  math/timeline/vector-arrow checks, in-memory GDI custom alpha cursor
+  extraction, legacy 24bpp/zero-alpha AND-mask extraction, standard
+  `IDC_ARROW` handle snapshot, empty/unreadable cursor fallback, raw-input
+  flag/header/queue checks, tray menu id mapping, debug-disabled no-op).
 * `cargo build --release` — succeeds with zero warnings; `cursorpop.exe`
-  is **519,168 bytes (507.0 KB / 0.50 MB)**, SHA-256
-  `09CCD65E6023814221B56A4E43B42C3EDD7DADA8BDD5A6CF43CC4FB469E0F89A`.
-* The previously live-launched v1 instance (PID 12032) was stopped to unlock
-  `target\release\cursorpop.exe` for the rebuild; the rebuilt exe was **not**
-  launched (no `cursorpop` process running, no debug log created).
+  is **519,680 bytes (507.5 KB / 0.50 MB)**, SHA-256
+  `023850D40EC706955DC76D8DA03DEE044B91273B3FC57361B9D47E9979729B93`.
+* The rebuilt exe was **not** launched for this custom-cursor fix (no
+  `cursorpop` process running, no debug log created).
 
 Not verified (the exe was deliberately not launched):
 
@@ -221,11 +229,13 @@ Not verified (the exe was deliberately not launched):
   can never leave the cursor invisible). An optional guarded
   `ShowCursor(FALSE)` during animation could remove the slight double image
   at the tip, but it trades away crash safety.
-* **Cursor bitmap path is untested at runtime.** Non-arrow cursors (I-beam,
-  hand, resize arrows, custom app cursors) go through GDI extraction that
-  only compiled — it needs a manual run with an I-beam and a custom cursor.
-  Alpha cursors and AND-mask cursors are both implemented; monochrome cursors
-  fall back to the vector arrow.
+* **Cursor bitmap path needs live visual confirmation.** Extraction is now
+  covered by unit tests using in-memory GDI custom alpha cursors and handmade
+  24bpp/zero-alpha DIBs with AND masks (plus a snapshot of the active
+  `IDC_ARROW` handle), but enlarged custom-theme cursors and non-arrow cursors
+  have not been visually confirmed on screen. Alpha cursors and AND-mask
+  cursors are both implemented; monochrome cursors fall back to the vector
+  arrow.
 * **Bitmap upscaling is bilinear.** Custom cursors at 3.5x will look slightly
   soft; a 2D vector redraw is not possible for arbitrary bitmaps. Lanczos or
   a sharpening pass would be the next step.
