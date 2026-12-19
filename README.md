@@ -35,8 +35,10 @@ smoothly enlarges the mouse cursor when you shake it in place — the macOS
 | `src/shake.rs` | Pure, unit-tested in-place shake detector (ring buffer of 10 ms buckets, 750 ms window, strict direction alternation, rejection reasons for diagnostics) |
 | `src/suppress.rs` | `SHQueryUserNotificationState` (only D3D fullscreen + presentation mode block) + foreground process check against `ignore_apps`; `inspect()` report for `--debug` |
 | `src/overlay.rs` | Cursor snapshot → premultiplied BGRA, `arrow_only_pop` cursor classification, vector-arrow fallback + one-entry render cache, resampling, temporary layered window, critically damped spring animation with `Instant` timing / `DwmFlush` pacing, mid-animation DPI/monitor rebase, logged `UpdateLayeredWindow` errors |
-| `src/tray.rs` | `Shell_NotifyIconW` tray icon and right-click menu (Test Pop, Pause/Resume, Open config.toml, Reload Config, Quit) |
+| `src/tray.rs` | `Shell_NotifyIconW` tray icon (loads embedded `IDI_ICON1` resource via `LoadImageW`, falls back to `IDI_APPLICATION`) and right-click menu (Test Pop, Pause/Resume, Open config.toml, Reload Config, Quit) |
 | `src/debug.rs` | `--debug` gate, `%TEMP%\cursorpop-debug.log` sink, `dlog!` macro |
+| `assets/cursorpop.ico` | Multi-size tray/app icon (16/20/24/32/40/48/64 BMP + 256 PNG entries), generated deterministically by `tools/generate_icon.py` |
+| `build.rs`, `resources/cursorpop.rc` | Fail-loud icon validation and `windres` compilation of `IDI_ICON1 ICON "assets/cursorpop.ico"` into the executable's `.rsrc` section |
 
 ### Shake detection
 
@@ -269,7 +271,7 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
 
 ## Verification Status
 
-* `cargo test` — 77 passed, 0 failed, 0 ignored (config defaults +
+* `cargo test` — 80 passed, 0 failed, 0 ignored (config defaults +
   generation/parsing/sanitizing + legacy `hold_ms = 450` → `100` migration
   without rewriting old files + custom `hold_ms` preservation (v1/v2/v3/v4)
   + v1→v2 threshold migration + v2 no-rewrite/custom preservation + v3/v4
@@ -286,16 +288,23 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
   in-memory GDI custom alpha cursor extraction, legacy 24bpp/zero-alpha
   AND-mask extraction, standard `IDC_ARROW` handle snapshot,
   empty/unreadable cursor fallback, raw-input flag/header/queue checks, tray
-  menu id mapping, debug-disabled no-op).
+  menu id mapping, embedded icon header/32bpp/16-32-48-256 entry validation,
+  embedded-icon-first/clean-fallback selection, `.rc`/`resource.h`/Rust
+  `IDI_APP_ICON` id sync, debug-disabled no-op).
 * `cargo build --release` — succeeds with zero warnings; `cursorpop.exe`
-  is **526,336 bytes (514.0 KB / 0.50 MB)**, SHA-256
-  `D636974BD3B5E83DF5FD761A630FD871A1871C0FF6E7A683AAA06ABAFF35B8E6`.
+  is **576,000 bytes (562.5 KB / 0.55 MB)**, SHA-256
+  `50DC7726A766B0215413F342BC666CFBF10E27DD61D1984105A3CCA0051F3B12`.
+  Verified by loading the built exe as a datafile and inspecting `.rsrc`:
+  `RT_GROUP_ICON` id `1` with 8 entries and matching `RT_ICON` blobs for
+  16/32/48/256 px.
 * `devkit.check()` and `devkit.audit()` results are recorded in the handoff
   for this change.
-* A running instance (PID 31528, started from `target\release`) was stopped
-  with the user's explicit approval to unlock the release binary; the rebuilt
-  exe was **not** launched for this faster-settle pass (no `cursorpop`
-  process started, no live debug log written).
+* Earlier in the session a running instance (PID 31528, started from
+  `target\release`) was stopped with the user's explicit approval to unlock
+  the release binary. This icon-embedding pass did not launch the rebuilt exe
+  (no `cursorpop` process was started by the agent and no live debug log was
+  written); the icon appearance in Explorer/notification area therefore still
+  needs a manual visual check.
 
 Not verified (the exe was deliberately not launched):
 
