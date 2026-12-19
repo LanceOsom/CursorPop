@@ -28,6 +28,7 @@ pub const CONFIG_VERSION: u32 = 4;
 pub const DEFAULT_MAX_SCALE: f32 = 3.5;
 pub const DEFAULT_HOLD_MS: u32 = 100;
 pub const DEFAULT_ARROW_ONLY_POP: bool = true;
+pub const DEFAULT_SUPPRESS_GAMES: bool = true;
 
 /// Legacy `hold_ms` default written by v1-v3. Kept only so old configs can
 /// be migrated without clobbering values the user actually customized.
@@ -59,6 +60,10 @@ pub struct Config {
     /// text I-beams, wait/appstarting, resize/crosshair and any other custom
     /// non-arrow cursor skip the pop instead of being enlarged.
     pub arrow_only_pop: bool,
+    /// Automatic game suppression (Game Mode/fullscreen/ignored running
+    /// processes). Default: `true`. Setting it to `false` keeps only the
+    /// explicit foreground `ignore_apps` and presentation-mode checks.
+    pub suppress_games: bool,
     /// "In-place shake" detector thresholds.
     pub sensitivity: Sensitivity,
     /// Executable names (leaf file name, case-insensitive) that never trigger.
@@ -73,6 +78,7 @@ impl Default for Config {
             max_scale: DEFAULT_MAX_SCALE,
             hold_ms: DEFAULT_HOLD_MS,
             arrow_only_pop: DEFAULT_ARROW_ONLY_POP,
+            suppress_games: DEFAULT_SUPPRESS_GAMES,
             sensitivity: Sensitivity::default(),
             ignore_apps: vec![
                 "Adobe Premiere Pro.exe".to_string(),
@@ -312,6 +318,10 @@ pub fn render_toml(cfg: &Config) -> String {
     s.push_str("# cursors skip the pop instead of being enlarged.\n");
     let _ = writeln!(s, "arrow_only_pop = {}", cfg.arrow_only_pop);
     s.push('\n');
+    s.push_str("# Suppress pops while a game is running (Game Mode/fullscreen or an\n");
+    s.push_str("# ignore_apps process). Set false to disable automatic game checks.\n");
+    let _ = writeln!(s, "suppress_games = {}", cfg.suppress_games);
+    s.push('\n');
     s.push_str("# Executable names that never trigger (case-insensitive).\n");
     let apps: Vec<String> = cfg
         .ignore_apps
@@ -403,8 +413,8 @@ mod tests {
         assert_eq!(c.max_scale, 3.5);
         assert_eq!(c.hold_ms, 100);
         assert!(c.arrow_only_pop, "arrow_only_pop defaults to true");
-        assert_eq!(
-            c.ignore_apps,
+        assert!(c.suppress_games, "suppress_games defaults to true");
+        assert_eq!(c.ignore_apps,
             vec![
                 "Adobe Premiere Pro.exe".to_string(),
                 "VALORANT-Win64-Shipping.exe".to_string()
@@ -433,6 +443,7 @@ mod tests {
         assert!(text.contains("max_scale = 3.5"));
         assert!(text.contains("hold_ms = 100"));
         assert!(text.contains("arrow_only_pop = true"));
+        assert!(text.contains("suppress_games = true"));
         assert!(text.contains("Adobe Premiere Pro.exe"));
         assert!(text.contains("VALORANT-Win64-Shipping.exe"));
         assert!(text.contains("enabled = true"));
@@ -651,6 +662,31 @@ max_box_px = 120.0
     }
 
     #[test]
+    fn suppress_games_toggle_defaults_true_and_round_trips_false() {
+        assert!(DEFAULT_SUPPRESS_GAMES);
+        assert!(Config::default().suppress_games);
+        assert!(parse("config_version = 4\n").unwrap().suppress_games);
+        assert!(
+            parse("config_version = 3\narrow_only_pop = false\n")
+                .unwrap()
+                .suppress_games
+        );
+
+        let cfg = parse("config_version = 4\nsuppress_games = false\n").unwrap();
+        assert!(!cfg.suppress_games);
+        let rendered = render_toml(&cfg);
+        assert!(rendered.contains("suppress_games = false"));
+        let parsed = parse(&rendered).unwrap();
+        assert!(!parsed.suppress_games);
+        assert_eq!(parsed, cfg);
+
+        // Missing key stays true in round-trip output.
+        let rendered_true = render_toml(&Config::default());
+        assert!(rendered_true.contains("suppress_games = true"));
+        assert!(parse(&rendered_true).unwrap().suppress_games);
+    }
+
+    #[test]
     fn explicit_v1_version_is_migrated() {
         let cfg = parse("config_version = 1\n[sensitivity]\nwindow_ms = 350\nmin_velocity = 900.0\nmin_step_px = 6.0\nmax_box_px = 120.0\n").unwrap();
         assert_eq!(cfg.sensitivity, Sensitivity::default());
@@ -665,6 +701,7 @@ max_box_px = 120.0
         assert_eq!(cfg.hold_ms, 800);
         assert!(cfg.enabled);
         assert!(cfg.arrow_only_pop);
+        assert!(cfg.suppress_games, "missing suppress_games defaults to true");
         assert_eq!(cfg.ignore_apps, Config::default().ignore_apps);
         assert_eq!(cfg.sensitivity, Sensitivity::default());
 
@@ -679,6 +716,7 @@ max_box_px = 120.0
         cfg.max_scale = 2.25;
         cfg.hold_ms = 600;
         cfg.arrow_only_pop = false;
+        cfg.suppress_games = false;
         cfg.ignore_apps = vec!["obs64.exe".into(), "My \"Game\".exe".into()];
         cfg.sensitivity.min_reversals = 6;
         cfg.sensitivity.min_velocity = 1200.0;

@@ -209,17 +209,20 @@ fn run() {
     };
 
     dlog!(
-        "main: startup complete - sink hwnd=0x{:X}, tray hwnd=0x{:X}, enabled={}, max_scale={}, hold_ms={}, arrow_only_pop={}",
+        "main: startup complete - sink hwnd=0x{:X}, tray hwnd=0x{:X}, enabled={}, max_scale={}, hold_ms={}, arrow_only_pop={}, suppress_games={}",
         sink.hwnd() as usize,
         tray.hwnd() as usize,
         cfg.enabled,
         cfg.max_scale,
         cfg.hold_ms,
-        cfg.arrow_only_pop
+        cfg.arrow_only_pop,
+        cfg.suppress_games
     );
+    let mut suppressor = suppress::Suppressor::default();
     if debug::enabled() {
         // Startup snapshot of what Windows reports for suppression.
-        let report = suppress::inspect(&cfg.ignore_apps);
+        let report =
+            suppressor.check(unsafe { GetTickCount64() }, &cfg.ignore_apps, cfg.suppress_games);
         dlog!("suppress: startup {}", report.describe());
     }
 
@@ -287,6 +290,8 @@ fn run() {
                         sample_suppression(
                             now,
                             &cfg.ignore_apps,
+                            cfg.suppress_games,
+                            &mut suppressor,
                             &mut last_suppress_sample_ms,
                             &mut last_suppress_log_ms,
                             &mut last_suppress_desc,
@@ -349,7 +354,8 @@ fn run() {
                                 detector.reset_all();
                                 return;
                             }
-                            let report = suppress::inspect(&cfg.ignore_apps);
+                            let report =
+                                suppressor.check(now, &cfg.ignore_apps, cfg.suppress_games);
                             dlog!("suppress: {}", report.describe());
                             if report.reason.is_some() {
                                 dlog!("shake: trigger SUPPRESSED by {:?}", report.reason);
@@ -407,6 +413,7 @@ fn run() {
                                     log_config(&fresh);
                                     cfg = fresh;
                                     detector = ShakeDetector::new(&cfg.sensitivity);
+                                    suppressor.invalidate();
                                     tray.set_paused(!cfg.enabled);
                                 }
                                 Err(e) => {
@@ -501,6 +508,8 @@ fn start_pop(cfg: &Config, now: u64, animator: &mut Option<overlay::Animator>) -
 fn sample_suppression(
     now: u64,
     ignore_apps: &[String],
+    suppress_games: bool,
+    suppressor: &mut suppress::Suppressor,
     last_sample_ms: &mut u64,
     last_log_ms: &mut u64,
     last_desc: &mut Option<String>,
@@ -509,7 +518,7 @@ fn sample_suppression(
         return;
     }
     *last_sample_ms = now;
-    let report = suppress::inspect(ignore_apps);
+    let report = suppressor.check(now, ignore_apps, suppress_games);
     let desc = report.describe();
     let changed = last_desc.as_deref() != Some(desc.as_str());
     if changed || now.saturating_sub(*last_log_ms) >= SUPPRESS_HEARTBEAT_MS {
@@ -526,12 +535,13 @@ fn log_config(cfg: &Config) {
     }
     let s = &cfg.sensitivity;
     dlog!(
-        "config: version={:?} enabled={} max_scale={} hold_ms={} arrow_only_pop={} ignore_apps={:?}",
+        "config: version={:?} enabled={} max_scale={} hold_ms={} arrow_only_pop={} suppress_games={} ignore_apps={:?}",
         cfg.config_version,
         cfg.enabled,
         cfg.max_scale,
         cfg.hold_ms,
         cfg.arrow_only_pop,
+        cfg.suppress_games,
         cfg.ignore_apps
     );
     dlog!(

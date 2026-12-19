@@ -33,7 +33,7 @@ smoothly enlarges the mouse cursor when you shake it in place — the macOS
 | `src/config.rs` | Load / auto-generate `%APPDATA%\CursorPop\config.toml`, `config_version` v4 + v1→v2 threshold migration + legacy `hold_ms` default migration + `arrow_only_pop` default, clamping, commented template |
 | `src/raw_input.rs` | Hidden `HWND_MESSAGE` window + `RIDEV_INPUTSINK` registration, explicit relative-flag check, `RAWMOUSE` delta parsing into a bounded queue, error/delta debug logging |
 | `src/shake.rs` | Pure, unit-tested in-place shake detector (ring buffer of 10 ms buckets, 750 ms window, strict direction alternation, rejection reasons for diagnostics) |
-| `src/suppress.rs` | `SHQueryUserNotificationState` (only D3D fullscreen + presentation mode block) + foreground process check against `ignore_apps`; `inspect()` report for `--debug` |
+| `src/suppress.rs` | `SHQueryUserNotificationState` (D3D fullscreen + presentation mode), read-only Game Mode registry detection + fullscreen foreground check, foreground/running process matching against `ignore_apps`, fail-closed on query errors, short-TTL cached `Suppressor` report for `--debug` |
 | `src/overlay.rs` | Cursor snapshot → premultiplied BGRA, `arrow_only_pop` cursor classification, vector-arrow fallback + one-entry render cache, resampling, temporary layered window, critically damped spring animation with `Instant` timing / `DwmFlush` pacing, mid-animation DPI/monitor rebase, logged `UpdateLayeredWindow` errors |
 | `src/tray.rs` | `Shell_NotifyIconW` tray icon (loads embedded `IDI_ICON1` resource via `LoadImageW`, falls back to `IDI_APPLICATION`) and right-click menu (Test Pop, Pause/Resume, Open config.toml, Reload Config, Quit) |
 | `src/debug.rs` | `--debug` gate, `%TEMP%\cursorpop-debug.log` sink, `dlog!` macro |
@@ -79,16 +79,33 @@ hand wiggles (tested with quantized sinusoidal motions at 125 Hz, 500 Hz and
 
 ### Suppression
 
-A trigger is suppressed only when:
+A trigger is suppressed when any of these hold:
 
-* `SHQueryUserNotificationState` returns `QUNS_RUNNING_D3D_FULL_SCREEN` or
-  `QUNS_PRESENTATION_MODE`, **or**
-* the foreground executable name matches `ignore_apps` (case-insensitive).
+* `SHQueryUserNotificationState` returns `QUNS_RUNNING_D3D_FULL_SCREEN`
+  (only while `suppress_games = true`) or `QUNS_PRESENTATION_MODE` (always),
+  **or**
+* the foreground executable name matches `ignore_apps` (case-insensitive;
+  always), **or**
+* with `suppress_games = true` (the default): a running process matches
+  `ignore_apps`, the foreground window is borderless/fullscreen on its
+  monitor, or Game Mode is enabled (`HKCU\Software\Microsoft\GameBar`
+  `AutoGameModeEnabled`, read-only) together with a fullscreen foreground.
+  Game Mode enabled on an ordinary windowed desktop does **not** suppress.
 
 `QUNS_BUSY` is deliberately **not** blocked: Windows 10/11 report it during
 ordinary desktop/borderless-window use and with Focus Assist on, which was
-silently suppressing real shakes. `--debug` logs the observed state, HRESULT
-(on query failure), foreground executable and the allow/suppress verdict.
+silently suppressing real shakes. **Fail closed:** a failed
+`SHQueryUserNotificationState` query (any `suppress_games` value), a failed
+Game Mode registry query, or a failed running-process snapshot suppresses the
+pop while `suppress_games = true`. `--debug` logs the observed state, HRESULT
+(on query failure), foreground executable, Game Mode/display/running match and
+the allow/suppress verdict. Decisions are cached in a short-TTL `Suppressor`
+(500 ms, keyed by `ignore_apps` + `suppress_games`, invalidated on Reload
+Config), so the OS is never polled per mouse event and idle CPU remains 0.0%.
+A suppressed trigger calls `detector.reset_all()` so the next valid shake is
+evaluated fresh. `suppress_games = false` disables the automatic game checks
+but keeps presentation-mode, foreground `ignore_apps` and fail-closed query
+handling.
 
 ### Cursor filtering (`arrow_only_pop`)
 
@@ -215,6 +232,7 @@ enabled = true
 max_scale = 3.5
 hold_ms = 100
 arrow_only_pop = true
+suppress_games = true
 ignore_apps = ["Adobe Premiere Pro.exe", "VALORANT-Win64-Shipping.exe"]
 
 [sensitivity]
@@ -271,8 +289,9 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
 
 ## Verification Status
 
-* `cargo test` — 80 passed, 0 failed, 0 ignored (config defaults +
-  generation/parsing/sanitizing + legacy `hold_ms = 450` → `100` migration
+* `cargo test` — 87 passed, 0 failed, 0 ignored (config defaults +
+  generation/parsing/sanitizing + `suppress_games` default/toggle round-trip
+  + legacy `hold_ms = 450` → `100` migration
   without rewriting old files + custom `hold_ms` preservation (v1/v2/v3/v4)
   + v1→v2 threshold migration + v2 no-rewrite/custom preservation + v3/v4
   `arrow_only_pop` round-trip in temp dirs, realistic 800/1600 DPI wiggles at
@@ -280,7 +299,11 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
   burst at misaligned 10 ms bucket boundaries (800/1600 DPI), post-settle
   re-arm inside the original cooldown, pure slow drift suppression,
   alternation false-positive guard, rejection outcomes, suppression state
-  mapping incl. `QUNS_BUSY` allowed, overlay math/critically damped spring
+  mapping incl. `QUNS_BUSY` allowed, short-TTL suppression cache
+  expiry/config-key/invalidation checks, `suppress_games` on/off toggling,
+  foreground/running case-insensitive `ignore_apps` matching, fail-closed
+  query/Game Mode/process error fallbacks and registry status mapping,
+  overlay math/critically damped spring
   timeline/faster 360 ms default settle (110 ms shrink)/no-snap boundary/
   zero-initial-velocity/no-tail checks,
   `IDC_HAND` / `IDC_IBEAM` / `IDC_WAIT` / hidden-cursor filtering with
@@ -292,19 +315,16 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
   embedded-icon-first/clean-fallback selection, `.rc`/`resource.h`/Rust
   `IDI_APP_ICON` id sync, debug-disabled no-op).
 * `cargo build --release` — succeeds with zero warnings; `cursorpop.exe`
-  is **576,000 bytes (562.5 KB / 0.55 MB)**, SHA-256
-  `50DC7726A766B0215413F342BC666CFBF10E27DD61D1984105A3CCA0051F3B12`.
+  is **581,632 bytes (568.0 KB / 0.55 MB)**, SHA-256
+  `AA231BC63BD8B282706B314FD58F136F7A3106E48C4E840D10BE869E3B57A053`.
   Verified by loading the built exe as a datafile and inspecting `.rsrc`:
   `RT_GROUP_ICON` id `1` with 8 entries and matching `RT_ICON` blobs for
   16/32/48/256 px.
 * `devkit.check()` and `devkit.audit()` results are recorded in the handoff
   for this change.
-* Earlier in the session a running instance (PID 31528, started from
-  `target\release`) was stopped with the user's explicit approval to unlock
-  the release binary. This icon-embedding pass did not launch the rebuilt exe
-  (no `cursorpop` process was started by the agent and no live debug log was
-  written); the icon appearance in Explorer/notification area therefore still
-  needs a manual visual check.
+* This suppression/tray pass did not launch the rebuilt exe (the agent
+  started no `cursorpop` process and wrote no live debug log); live game
+  suppression and icon appearance still need manual confirmation.
 
 Not verified (the exe was deliberately not launched):
 
@@ -362,9 +382,9 @@ Not verified (the exe was deliberately not launched):
   `arrow_only_pop = true` because the kind is `Unavailable`).
 * **Elevated foreground windows** (UIPI) still receive our sink input, but
   `QueryFullProcessImageNameW` on an elevated process can fail for a
-  non-elevated CursorPop; `ignore_apps` then falls back to the shell's
-  notification state alone. Run elevated if you need matching on elevated
-  apps.
+  non-elevated CursorPop; with `suppress_games = true` the Toolhelp
+  running-process snapshot still matches `ignore_apps` by executable name,
+  otherwise run elevated if you need foreground-only matching.
 
 ## Runtime Notes
 
@@ -375,3 +395,4 @@ Not verified (the exe was deliberately not launched):
 * Debug-only throttling: non-trigger shake reasons are logged at most every
   250 ms (or when the reason changes); suppression state is sampled at most
   once per second while the mouse moves and logged on change or every 5 s.
+  All trigger/debug checks share the 500 ms cached `Suppressor`.
