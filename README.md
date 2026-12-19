@@ -11,9 +11,11 @@ smoothly enlarges the mouse cursor when you shake it in place — the macOS
   API). The real cursor is never hidden. If the process crashes or is killed,
   the user's cursor is exactly as Windows drew it.
 * **Zero idle allocation.** There is no overlay window, no DIB, no GDI
-  object and no timer at idle. A layered window + one DIB are created when a
-  shake triggers (or **Test Pop** is chosen), animated, then destroyed/freed
-  the moment the cursor settles back to 1.0x.
+  object and no timer at idle (no `WM_TIMER` is ever created). A layered
+  window + one DIB are created when a shake triggers (or **Test Pop** is
+  chosen), animated with high-resolution timing, then destroyed/freed the
+  moment the cursor settles back to 1.0x. The temporary frame pacer lives
+  only inside the active animator.
 * **No global mouse hook.** Motion comes from a background Raw Input sink
   (`RegisterRawInputDevices` + `RIDEV_INPUTSINK` on an `HWND_MESSAGE`
   window), so `WH_MOUSE_LL` is not used and other apps see no added latency.
@@ -27,12 +29,12 @@ smoothly enlarges the mouse cursor when you shake it in place — the macOS
 
 | Module | Responsibility |
 | --- | --- |
-| `src/main.rs` | Single-threaded message loop, `--debug` parsing, single-instance mutex, DPI awareness, Test Pop / menu handling, fatal startup dialogs, teardown order |
-| `src/config.rs` | Load / auto-generate `%APPDATA%\CursorPop\config.toml`, `config_version` + v1→v2 threshold migration, defaults, clamping, commented template |
+| `src/main.rs` | Single-threaded message loop, `--debug` parsing, single-instance mutex, DPI awareness, `arrow_only_pop` filter, Test Pop / menu handling, fatal startup dialogs, teardown order |
+| `src/config.rs` | Load / auto-generate `%APPDATA%\CursorPop\config.toml`, `config_version` v3 + v1→v2 threshold migration + `arrow_only_pop` default, clamping, commented template |
 | `src/raw_input.rs` | Hidden `HWND_MESSAGE` window + `RIDEV_INPUTSINK` registration, explicit relative-flag check, `RAWMOUSE` delta parsing into a bounded queue, error/delta debug logging |
 | `src/shake.rs` | Pure, unit-tested in-place shake detector (ring buffer of 10 ms buckets, 750 ms window, strict direction alternation, rejection reasons for diagnostics) |
 | `src/suppress.rs` | `SHQueryUserNotificationState` (only D3D fullscreen + presentation mode block) + foreground process check against `ignore_apps`; `inspect()` report for `--debug` |
-| `src/overlay.rs` | Cursor snapshot → premultiplied BGRA, vector-arrow fallback, resampling, temporary layered window, 60 fps animation, logged `UpdateLayeredWindow` errors |
+| `src/overlay.rs` | Cursor snapshot → premultiplied BGRA, `arrow_only_pop` cursor classification, vector-arrow fallback + one-entry render cache, resampling, temporary layered window, damped-spring animation with `Instant` timing / `DwmFlush` pacing, mid-animation DPI/monitor rebase, logged `UpdateLayeredWindow` errors |
 | `src/tray.rs` | `Shell_NotifyIconW` tray icon and right-click menu (Test Pop, Pause/Resume, Open config.toml, Reload Config, Quit) |
 | `src/debug.rs` | `--debug` gate, `%TEMP%\cursorpop-debug.log` sink, `dlog!` macro |
 
@@ -77,12 +79,50 @@ ordinary desktop/borderless-window use and with Focus Assist on, which was
 silently suppressing real shakes. `--debug` logs the observed state, HRESULT
 (on query failure), foreground executable and the allow/suppress verdict.
 
+### Cursor filtering (`arrow_only_pop`)
+
+`arrow_only_pop = true` (the default) pops **only while the active cursor is
+the arrow**. The active cursor is classified by handle against
+`LoadCursorW(NULL, IDC_ARROW)` / `IDC_HAND` / `IDC_IBEAM`; everything else
+active is treated as non-arrow:
+
+* `IDC_ARROW` → **Arrow** (allowed; custom Windows cursor schemes resolve
+  `IDC_ARROW` to the scheme's arrow handle, so themed arrows still pop).
+* `IDC_HAND` → **Hand** (skipped).
+* `IDC_IBEAM` → **IBeam** (skipped).
+* `IDC_WAIT`, `IDC_APPSTARTING`, resize (`IDC_SIZEWE` / `IDC_SIZENS` /
+  `IDC_SIZEALL`), `IDC_CROSS`, `IDC_NO`, `IDC_UPARROW`, custom app cursors or
+  any other visible non-arrow handle → **Other** (skipped).
+* Hidden cursor / unreadable `GetCursorInfo` → **Unavailable** (skipped).
+
+A skipped trigger is logged under `--debug` and does not start an animation,
+does not arm the post-animation guard, and does not reset the animation
+clock. Set `arrow_only_pop = false` to restore popping on every cursor kind.
+**Test Pop** deliberately bypasses this filter (as it bypasses shake,
+suppression, pause and the guard) so the overlay pipeline can always be
+exercised on demand.
+
 ### Animation
 
-`ease-out` grow (130 ms) → hold (`hold_ms`) → `ease-in-out` cubic shrink
-(200 ms) back to 1.0x. Shrink starts slow (ease-in) and lands softly
-instead of snapping in the final frame. Frames are driven by a `WM_TIMER`
-(~16 ms) that only exists while the overlay exists.
+Damped-spring grow (`150 ms`) → hold (`hold_ms`) → damped-spring settle
+(`260 ms`) back to 1.0x. The normalized spring response (ζ = 0.8 sampled at
+its first peak) starts with zero velocity, accelerates crisply through the
+middle, and lands at exactly its target with zero velocity — so the grow →
+hold, hold → settle and settle → 1.0x hand-offs never snap or overshoot.
+
+Frames are driven by high-resolution `Instant` (`QueryPerformanceCounter`)
+elapsed time, never `WM_TIMER`. While a pop is active the loop polls input
+without blocking, renders one frame, then waits for the next compositor
+refresh with `DwmFlush` when DWM composition is available. If
+`DwmIsCompositionEnabled` / `DwmFlush` is unavailable or fails, the pacer
+falls back cleanly to an `Instant` deadline (~16.7 ms) with short sleeps.
+At idle the process blocks in `GetMessageW` with no timer, no overlay and no
+DIB. If the cursor crosses to another monitor or the monitor's effective DPI
+changes mid-pop, the cursor is re-snapshotted and the source/overlay is
+rebuilt at the new physical size while the animation clock continues
+smoothly from where it was. The vector-arrow fallback is rendered once at
+peak size with 3x3 supersampling and cached (one plain-memory buffer keyed by
+size) across pops, so `max_scale` does not re-render it on each pop.
 
 ### Cursor image
 
@@ -120,19 +160,20 @@ Without the flag nothing is opened or written. The trace records:
   (`dx`, `dy`, `usFlags`, `t_ms`), and every skipped report (non-mouse,
   absolute/tablet/RDP, zero delta, `GetRawInputData` failures with
   `GetLastError` and `cbSizeHeader`);
-* shake: each trigger with the delta and event age, plus throttled
-  non-trigger reasons (`NotEnoughSwings { fast_swings, needed, box }`,
-  `TooWide { box, max }`, `Cooldown { remaining_ms }`) and the 200 ms
-  post-animation guard rejection;
+* shake: each trigger with the delta and event age, `arrow_only_pop`
+  skip lines with the active cursor kind, plus throttled non-trigger reasons
+  (`NotEnoughSwings { fast_swings, needed, box }`, `TooWide { box, max }`,
+  `Cooldown { remaining_ms }`) and the 200 ms post-animation guard rejection;
 * suppression: sampled state/foreground/verdict on startup, once per second
   while the mouse moves (logged on change or heartbeat), and re-checked at
   every trigger;
 * overlay: cursor capture path (bitmap dimensions + hotspot + transparency
   source, empty snapshot, or vector-arrow fallback), `Animator::start` and
-  `Overlay::new` failures, `GetCursorPos` / `GetDC` failures,
-  `UpdateLayeredWindow` success and failures with `GetLastError`, the first
-  `ShowWindow(SW_SHOWNOACTIVATE)` call, per-frame failures, `SetTimer` errors
-  and animation settle;
+  `Overlay::new` failures, vector-arrow cache hit/miss, `GetCursorPos` /
+  `GetDC` failures, `UpdateLayeredWindow` success and failures with
+  `GetLastError`, the first `ShowWindow(SW_SHOWNOACTIVATE)` call, per-frame
+  failures, frame pacing choice (`DwmFlush` vs `Instant` fallback), DPI /
+  monitor rebase events and animation settle;
 * tray actions: Test Pop, Pause/Resume, Open config.toml
   (`ShellExecuteW` result), Reload Config success/failure, Quit.
 
@@ -144,18 +185,20 @@ silently.
 
 The tray menu's first item, **Test Pop**, immediately starts the pop
 animation at the current cursor position, bypassing the shake detector,
-suppression, pause state and the post-animation guard. It exercises the
-cursor capture → layered window → `UpdateLayeredWindow` pipeline on demand.
+suppression, pause state, post-animation guard and the `arrow_only_pop`
+cursor filter. It exercises the cursor capture → layered window →
+`UpdateLayeredWindow` pipeline on demand.
 
 ## Configuration
 
 `%APPDATA%\CursorPop\config.toml` is generated on first run:
 
 ```toml
-config_version = 2
+config_version = 3
 enabled = true
 max_scale = 3.5
 hold_ms = 450
+arrow_only_pop = true
 ignore_apps = ["Adobe Premiere Pro.exe", "VALORANT-Win64-Shipping.exe"]
 
 [sensitivity]
@@ -170,16 +213,26 @@ Edit, save, then pick **Reload Config** from the tray menu. A malformed
 file is never overwritten: the app keeps running with its previous
 (in-memory) settings. Out-of-range or non-finite values are clamped.
 
-### Migration from v1
+### Migration (v1 / v2 → v3)
 
-v1 files have no `config_version` key (or `config_version = 1`). On load,
-each sensitivity field still equal to the exact v1 default is upgraded to
-the v2 default; fields the user customized are kept as-is, and the migrated
-file is rewritten once with `config_version = 2`. A file that already says
-`config_version = 2` is never migrated or rewritten, even if it explicitly
-sets the old v1 values (so hand-tuned thresholds are preserved). The live
-config created by v1 is therefore upgraded automatically on next launch, or
-immediately when **Reload Config** is used.
+* **v1** files have no `config_version` key (or `config_version = 1`). On
+  load, each sensitivity field still equal to the exact v1 default is
+  upgraded to the v2 default; fields the user customized are kept as-is.
+  Missing `arrow_only_pop` resolves to `true`. A migrated default v1 file is
+  rewritten once as `config_version = 3`; a v1 file with custom sensitivity
+  values is left untouched on disk while still getting `arrow_only_pop =
+  true` in memory.
+* **v2** files are never migrated or rewritten, even if they explicitly set
+  old v1 thresholds or omit `arrow_only_pop` (which defaults to `true` in
+  memory). Custom values — including an explicit `arrow_only_pop = false`
+  already present in a v2 file — are preserved verbatim.
+* **v3** files keep `arrow_only_pop` exactly as written across reloads;
+  `render_toml` round-trips it with the rest of the config.
+
+The live config created by v1 is therefore upgraded automatically on next
+launch, or immediately when **Reload Config** is used. Existing v2 live
+configs are read in place without being rewritten and gain
+`arrow_only_pop = true` behaviour until the user edits them.
 
 ## Build & Test
 
@@ -194,31 +247,36 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
 
 ## Verification Status
 
-Verified in this session:
-
-* `cargo test` — 64 passed, 0 failed, 0 ignored (config defaults +
-  generation/parsing/sanitizing + v1→v2 migration and v2 preservation in
-  temp dirs, realistic 800/1600 DPI wiggles at 125/500/1000 Hz polling,
+* `cargo test` — 70 passed, 0 failed, 0 ignored (config defaults +
+  generation/parsing/sanitizing + v1→v2 threshold migration + v2
+  no-rewrite/custom preservation + v3 `arrow_only_pop` round-trip in temp
+  dirs, realistic 800/1600 DPI wiggles at 125/500/1000 Hz polling,
   trigger/non-trigger cases, alternation false-positive guard, rejection
   outcomes, suppression state mapping incl. `QUNS_BUSY` allowed, overlay
-  math/timeline/vector-arrow checks, in-memory GDI custom alpha cursor
-  extraction, legacy 24bpp/zero-alpha AND-mask extraction, standard
+  math/spring timeline/no-snap boundary checks, `IDC_HAND` / `IDC_IBEAM` /
+  `IDC_WAIT` / hidden-cursor filtering with `arrow_only_pop` on and off,
+  vector-arrow cache reuse, vector-arrow checks, in-memory GDI custom alpha
+  cursor extraction, legacy 24bpp/zero-alpha AND-mask extraction, standard
   `IDC_ARROW` handle snapshot, empty/unreadable cursor fallback, raw-input
   flag/header/queue checks, tray menu id mapping, debug-disabled no-op).
 * `cargo build --release` — succeeds with zero warnings; `cursorpop.exe`
-  is **519,680 bytes (507.5 KB / 0.50 MB)**, SHA-256
-  `023850D40EC706955DC76D8DA03DEE044B91273B3FC57361B9D47E9979729B93`.
-* The rebuilt exe was **not** launched for this custom-cursor fix (no
-  `cursorpop` process running, no debug log created).
+  is **526,336 bytes (514.0 KB / 0.50 MB)**, SHA-256
+  `A0F9E410F9D35B5F47AAE178D4D09C75B7D4BD04B61F29199A93655F30E483FF`.
+* `devkit.check()` and `devkit.audit()` results are recorded in the handoff
+  for this change.
+* The rebuilt exe was **not** launched for this polish/filter pass (no
+  `cursorpop` process started, no live debug log written).
 
 Not verified (the exe was deliberately not launched):
 
-* Live shake → pop on real hardware, **Test Pop** visibility on screen,
-  tray menu interaction, icon appearance in the notification area,
-  suppression inside Premiere Pro / VALORANT / exclusive fullscreen.
+* Live shake → pop on real hardware with the new spring timing / `DwmFlush`
+  pacing, mid-animation multi-monitor or DPI-change rebase, `arrow_only_pop`
+  skipping a real `IDC_HAND`/`IDC_IBEAM` cursor (unit-tested with real
+  `LoadCursorW` handles only), **Test Pop** visibility on screen, tray menu
+  interaction, icon appearance in the notification area, suppression inside
+  Premiere Pro / VALORANT / exclusive fullscreen.
 * Actual contents of `%TEMP%\cursorpop-debug.log` from a real `--debug` run
-  (log call sites compile and the off-state test passes; the on-state path
-  has not been exercised live).
+  of this build.
 * Idle RAM (~1–2 MB expected: tiny image, raw-input + tray windows only)
   and 0.0% idle CPU; both need Task Manager confirmation on a real run.
 
@@ -229,28 +287,39 @@ Not verified (the exe was deliberately not launched):
   can never leave the cursor invisible). An optional guarded
   `ShowCursor(FALSE)` during animation could remove the slight double image
   at the tip, but it trades away crash safety.
-* **Cursor bitmap path needs live visual confirmation.** Extraction is now
+* **Cursor bitmap path needs live visual confirmation.** Extraction is
   covered by unit tests using in-memory GDI custom alpha cursors and handmade
   24bpp/zero-alpha DIBs with AND masks (plus a snapshot of the active
-  `IDC_ARROW` handle), but enlarged custom-theme cursors and non-arrow cursors
-  have not been visually confirmed on screen. Alpha cursors and AND-mask
-  cursors are both implemented; monochrome cursors fall back to the vector
-  arrow.
+  `IDC_ARROW` handle), but enlarged custom-theme arrow cursors have not been
+  visually confirmed on screen with the spring/pacing changes. Alpha cursors
+  and AND-mask cursors are both implemented; monochrome cursors fall back to
+  the vector arrow.
+* **Arrow filter is standard-handle based.** `IDC_ARROW` (including the
+  active scheme's arrow) is the only allowed kind; an app that sets a
+  custom-drawn arrow that is not the system `IDC_ARROW` handle is classified
+  as `Other` and skipped while `arrow_only_pop = true`. Set
+  `arrow_only_pop = false` if that matters for a specific app.
 * **Bitmap upscaling is bilinear.** Custom cursors at 3.5x will look slightly
   soft; a 2D vector redraw is not possible for arbitrary bitmaps. Lanczos or
   a sharpening pass would be the next step.
-* **Vector arrow render cost at extreme settings.** The arrow is rendered
-  once per pop at `base_size × max_scale` with 3x3 supersampling. At default
-  3.5x that is 112×112 (imperceptible), but at `max_scale = 8` on a 48 px
-  DPI cursor it is 384×384 and may add a few tens of ms to the first frame.
-  A cached max-size render or analytic AA would fix this.
-* **Per-monitor DPI changes mid-animation** are not handled (the bitmap is
-  sized from the cursor at trigger time).
-* **Animation frame pacing** relies on `WM_TIMER` (~15.6 ms, ≈64 fps). It is
-  close to 60 fps but not vsync-locked; a waitable timer or
-  `DwmFlush`-paced loop would be smoother at a small idle-complexity cost.
+* **Vector arrow cache is one plain-memory buffer.** It holds only the most
+  recent `(max_w, max_h)` supersampled render (no GDI handles, window or
+  timer) and is populated only after a vector-arrow fallback actually runs;
+  extreme `max_scale = 8` on a large DPI cursor can still make that first
+  fallback render take a few tens of ms, after which it is reused.
+* **`DwmFlush` pacing depends on compositor state.** With DWM composition
+  disabled, on some remote-desktop sessions, or if `DwmFlush` returns an
+  error, the animator logs the fallback and paces with `Instant` deadlines
+  (~16.7 ms). `DwmFlush` blocks the single-threaded loop for at most roughly
+  one refresh interval per frame; queued input/menu messages are drained on
+  the next pass.
+* **Mid-animation rebase re-snapshots the active cursor.** Crossing
+  monitors or a DPI change rebuilds the source/overlay at the new physical
+  size while keeping the animation clock; if the new overlay cannot be
+  created, the previous overlay/source is kept and the failure is logged.
 * **Cursor is hidden** (`CURSOR_SHOWING` clear) at trigger time → the vector
-  arrow is shown instead of a snapshot.
+  arrow is shown instead of a snapshot (and a shake trigger is skipped when
+  `arrow_only_pop = true` because the kind is `Unavailable`).
 * **Elevated foreground windows** (UIPI) still receive our sink input, but
   `QueryFullProcessImageNameW` on an elevated process can fail for a
   non-elevated CursorPop; `ignore_apps` then falls back to the shell's

@@ -1,50 +1,60 @@
-﻿//! Temporary overlay: hide nothing, mutate nothing â€” draw a scaled copy of
+﻿//! Temporary overlay: hide nothing, mutate nothing — draw a scaled copy of
 //! the cursor in a click-through layered window that exists only while the
 //! pop animation runs.
 //!
 //! Lifecycle (zero idle allocation):
 //!   `Animator::start()` -> snapshot cursor, create layered window + one DIB
-//!   `Animator::step(now)` -> 60 fps frames (UpdateLayeredWindow):
-//!       ease-out grow -> hold `hold_ms` -> ease-in-out shrink to 1.0x
+//!   frame tick (high-res `Instant` elapsed) -> damped-spring grow to
+//!       `max_scale`, hold `hold_ms`, damped-spring settle back to 1.0x
 //!   dropped when `step()` returns false -> DestroyWindow + DeleteObject/DeleteDC
+//!
+//! Pacing prefers `DwmFlush` (vsync/compositor frame) on the active overlay
+//! and falls back cleanly to an `Instant` deadline loop when DWM composition
+//! is unavailable. Mid-animation monitor/DPI changes trigger a fresh cursor
+//! snapshot and overlay rebuild at the new size.
 //!
 //! Safety: the real system cursor is never hidden or modified, and no
 //! registry key or `SystemParametersInfoW` setting is touched. If this
 //! process dies at any point, the user's cursor is exactly as Windows drew it.
 //!
 //! The rendering helpers (`render_vector_arrow`, `resize_area`,
-//! `resize_bilinear`, `premultiply`, `scale_at`) are pure and unit-tested
-//! without creating any window.
+//! `resize_bilinear`, `premultiply`, `scale_at`, cursor-kind policy) are pure
+//! and unit-tested without creating any window.
 
 use std::ffi::c_void;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
+use windows_sys::Win32::Graphics::Dwm::{DwmFlush, DwmIsCompositionEnabled};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW,
-    ReleaseDC, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, AC_SRC_ALPHA, AC_SRC_OVER,
+    MonitorFromPoint, ReleaseDC, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    AC_SRC_ALPHA, AC_SRC_OVER,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorInfo, GetCursorPos, GetIconInfo,
-    RegisterClassW, SetWindowPos, ShowWindow, UpdateLayeredWindow, CURSORINFO, CURSOR_SHOWING,
-    HCURSOR, HWND_TOPMOST, ICONINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
-    ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    LoadCursorW, RegisterClassW, SetWindowPos, ShowWindow, UpdateLayeredWindow, CURSORINFO,
+    CURSOR_SHOWING, HCURSOR, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND, IDC_IBEAM, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::dlog;
 
-/// ~60 fps timer interval for the animation.
-pub const FRAME_INTERVAL_MS: u32 = 16;
-/// Ease-out grow duration.
-pub const GROW_MS: f32 = 130.0;
-/// Ease-in shrink duration.
-pub const SHRINK_MS: f32 = 200.0;
+/// Damped-spring grow duration.
+pub const GROW_MS: f32 = 150.0;
+/// Damped-spring settle (shrink) duration.
+pub const SHRINK_MS: f32 = 260.0;
+/// Fallback pacing interval when DWM composition / `DwmFlush` is unavailable.
+pub const FALLBACK_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
 // ---------------------------------------------------------------------------
 // Cursor snapshot model
@@ -120,6 +130,77 @@ impl CursorImage {
             hotspot_x: (base_w as f32 * ARROW_TIP.0 / ARROW_UNITS).round() as i32,
             hotspot_y: (base_h as f32 * ARROW_TIP.1 / ARROW_UNITS).round() as i32,
         }
+    }
+}
+
+/// Identity of the cursor currently shown by Windows, used by
+/// `arrow_only_pop` to suppress pops on link hands, text I-beams and every
+/// other non-arrow cursor (wait, appstarting, resize, crosshair, custom app
+/// cursors, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorKind {
+    Arrow,
+    Hand,
+    IBeam,
+    /// Any other visible non-arrow cursor (wait, appstarting, resize,
+    /// crosshair, custom app cursor, ...).
+    Other,
+    /// No visible cursor (`GetCursorInfo` failed, hidden, or null handle).
+    Unavailable,
+}
+
+impl CursorKind {
+    pub fn is_arrow(self) -> bool {
+        matches!(self, CursorKind::Arrow)
+    }
+}
+
+/// Pure `arrow_only_pop` policy: when enabled, only a visible arrow cursor
+/// may pop. Every non-arrow kind (hand, I-beam, wait, appstarting,
+/// resize/crosshair, custom, hidden) is skipped.
+pub fn should_pop_cursor(arrow_only_pop: bool, kind: CursorKind) -> bool {
+    !arrow_only_pop || kind.is_arrow()
+}
+
+/// Pure handle classification against the current scheme's arrow, hand and
+/// I-beam handles (`LoadCursorW(NULL, IDC_*)`). Everything else active is
+/// treated as a non-arrow cursor.
+pub fn classify_cursor_handle(
+    hcursor: HCURSOR,
+    arrow: HCURSOR,
+    hand: HCURSOR,
+    ibeam: HCURSOR,
+) -> CursorKind {
+    if hcursor.is_null() {
+        return CursorKind::Unavailable;
+    }
+    if !arrow.is_null() && hcursor == arrow {
+        CursorKind::Arrow
+    } else if !hand.is_null() && hcursor == hand {
+        CursorKind::Hand
+    } else if !ibeam.is_null() && hcursor == ibeam {
+        CursorKind::IBeam
+    } else {
+        CursorKind::Other
+    }
+}
+
+/// Classify the active system cursor without mutating any cursor state.
+/// Returns `Unavailable` when the cursor is hidden or unreadable.
+pub fn active_cursor_kind() -> CursorKind {
+    unsafe {
+        let arrow = LoadCursorW(null_mut(), IDC_ARROW);
+        let hand = LoadCursorW(null_mut(), IDC_HAND);
+        let ibeam = LoadCursorW(null_mut(), IDC_IBEAM);
+        let mut ci: CURSORINFO = zeroed();
+        ci.cbSize = size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut ci) == 0 {
+            return CursorKind::Unavailable;
+        }
+        if ci.hCursor.is_null() || (ci.flags & CURSOR_SHOWING) == 0 {
+            return CursorKind::Unavailable;
+        }
+        classify_cursor_handle(ci.hCursor, arrow, hand, ibeam)
     }
 }
 
@@ -729,25 +810,36 @@ pub fn render_vector_arrow(width: u32, height: u32) -> Vec<u32> {
 // Animation timing (pure)
 // ---------------------------------------------------------------------------
 
-fn ease_out_cubic(t: f32) -> f32 {
-    let u = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - u * u * u
-}
+/// Damping ratio of the normalized damped-spring curve used for both the
+/// scale-up and the settle. Slightly underdamped yields a crisp acceleration
+/// followed by a soft, spring-like landing; sampling at the first peak
+/// (`ω_d T = π`) gives exactly zero velocity at both endpoints with no
+/// overshoot after normalization.
+const SPRING_ZETA: f32 = 0.8;
 
-/// Cubic ease-in-out: starts slow (ease-in), finishes slow so the cursor
-/// lands on 1.0x softly instead of snapping in the last frame.
-fn ease_in_out_cubic(t: f32) -> f32 {
+/// Normalized damped-spring step response on `t ∈ [0, 1]`: starts at 0 with
+/// zero velocity, accelerates, decelerates smoothly, and lands at exactly 1
+/// with zero velocity (so phase hand-offs and the final settle never snap).
+fn spring_ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
-    if t < 0.5 {
-        4.0 * t * t * t
-    } else {
-        let u = -2.0 * t + 2.0;
-        1.0 - u * u * u / 2.0
+    if t <= 0.0 {
+        return 0.0;
     }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let root = (1.0 - SPRING_ZETA * SPRING_ZETA).sqrt();
+    // ζωT evaluated at the first oscillator peak (ω_d T = π).
+    let damp = SPRING_ZETA * std::f32::consts::PI / root;
+    let phase = std::f32::consts::PI * t;
+    let decay = (-damp * t).exp();
+    let raw = 1.0 - decay * (phase.cos() + (SPRING_ZETA / root) * phase.sin());
+    let peak = 1.0 + (-damp).exp();
+    (raw / peak).clamp(0.0, 1.0)
 }
 
-/// Scale factor at `elapsed_ms`: ease-out grow to `max_scale`, hold for
-/// `hold_ms`, ease-in-out shrink back to 1.0. Returns `None` once finished.
+/// Scale factor at `elapsed_ms`: damped-spring grow to `max_scale`, hold for
+/// `hold_ms`, damped-spring settle back to 1.0. Returns `None` once finished.
 pub fn scale_at(elapsed_ms: f32, max_scale: f32, hold_ms: f32) -> Option<f32> {
     if !(elapsed_ms >= 0.0) {
         return None;
@@ -755,14 +847,141 @@ pub fn scale_at(elapsed_ms: f32, max_scale: f32, hold_ms: f32) -> Option<f32> {
     let max_scale = max_scale.max(1.0);
     let hold_ms = hold_ms.max(0.0);
     if elapsed_ms < GROW_MS {
-        Some(1.0 + (max_scale - 1.0) * ease_out_cubic(elapsed_ms / GROW_MS))
+        Some(1.0 + (max_scale - 1.0) * spring_ease(elapsed_ms / GROW_MS))
     } else if elapsed_ms < GROW_MS + hold_ms {
         Some(max_scale)
     } else if elapsed_ms < GROW_MS + hold_ms + SHRINK_MS {
         let t = (elapsed_ms - GROW_MS - hold_ms) / SHRINK_MS;
-        Some(max_scale - (max_scale - 1.0) * ease_in_out_cubic(t))
+        Some(max_scale - (max_scale - 1.0) * spring_ease(t))
     } else {
         None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vector arrow cache (no GDI handles; one pre-rendered pixel buffer)
+// ---------------------------------------------------------------------------
+
+/// One-entry cache keyed by `(max_w, max_h)`. Rendering the supersampled
+/// vector arrow at `max_scale` is the only expensive part of a fallback pop;
+/// caching avoids paying it on every pop. The cached buffer is plain memory
+/// (never an overlay window, DIB or timer) and is only populated when a
+/// vector-arrow fallback actually runs.
+static VECTOR_ARROW_CACHE: Mutex<Option<((u32, u32), Arc<Vec<u32>>)>> = Mutex::new(None);
+
+fn cached_vector_arrow(width: u32, height: u32) -> Arc<Vec<u32>> {
+    let w = width.max(1);
+    let h = height.max(1);
+    if let Ok(mut guard) = VECTOR_ARROW_CACHE.lock() {
+        if let Some(((cw, ch), pixels)) = guard.as_ref() {
+            if *cw == w && *ch == h {
+                dlog!("overlay: vector arrow cache hit {w}x{h}");
+                return Arc::clone(pixels);
+            }
+        }
+        dlog!("overlay: vector arrow cache miss - rendering supersampled {w}x{h}");
+        let pixels = Arc::new(render_vector_arrow(w, h));
+        *guard = Some(((w, h), Arc::clone(&pixels)));
+        pixels
+    } else {
+        // Poisoned cache: never fail the pop, just render uncached.
+        Arc::new(render_vector_arrow(w, h))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame pacing (DwmFlush when available, high-res Instant fallback)
+// ---------------------------------------------------------------------------
+
+/// Paces frames on the active overlay. Prefers `DwmIsCompositionEnabled` +
+/// `DwmFlush` so each frame lands on a compositor refresh; if DWM is
+/// unavailable/disabled/failing it falls back to an `Instant` deadline loop
+/// with short sleeps and a sub-millisecond spin tail. Holds no OS handles or
+/// allocations; lives inside `Animator` and is dropped when the pop settles.
+pub struct FramePacer {
+    dwm_ok: bool,
+    dwm_checked: bool,
+    last_frame: Option<Instant>,
+}
+
+impl FramePacer {
+    pub const fn new() -> Self {
+        Self {
+            dwm_ok: true,
+            dwm_checked: false,
+            last_frame: None,
+        }
+    }
+
+    /// Wait until the next frame should be rendered. Called only while an
+    /// animation is active.
+    pub fn wait_next_frame(&mut self) {
+        if self.dwm_ok {
+            if !self.dwm_checked {
+                self.dwm_checked = true;
+                let mut enabled: i32 = 0;
+                let hr = unsafe { DwmIsCompositionEnabled(&mut enabled) };
+                if hr < 0 || enabled == 0 {
+                    self.dwm_ok = false;
+                    dlog!(
+                        "anim: DWM composition unavailable (hr=0x{:08X}, enabled={enabled}) - falling back to Instant deadline pacing",
+                        hr as u32
+                    );
+                } else {
+                    dlog!("anim: pacing via DwmFlush (DWM composition enabled)");
+                }
+            }
+            if self.dwm_ok {
+                let hr = unsafe { DwmFlush() };
+                if hr >= 0 {
+                    self.last_frame = Some(Instant::now());
+                    return;
+                }
+                self.dwm_ok = false;
+                dlog!(
+                    "anim: DwmFlush failed (hr=0x{:08X}) - falling back to Instant deadline pacing",
+                    hr as u32
+                );
+            }
+        }
+
+        let target = self.last_frame.unwrap_or_else(Instant::now) + FALLBACK_FRAME_INTERVAL;
+        loop {
+            let now = Instant::now();
+            if now >= target {
+                break;
+            }
+            let remain = target - now;
+            if remain > Duration::from_millis(1) {
+                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        self.last_frame = Some(Instant::now());
+    }
+}
+
+impl Default for FramePacer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Current monitor + effective DPI under the cursor position (per-monitor v2
+/// physical pixels). `None` values mean the query failed; callers fall back
+/// to the previous monitor without changing the animation.
+fn monitor_and_dpi_at(pt: POINT) -> (HMONITOR, u32) {
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_null() {
+            return (null_mut(), 0);
+        }
+        let mut dpi_x: u32 = 0;
+        let mut dpi_y: u32 = 0;
+        let hr = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let dpi = if hr >= 0 && dpi_x > 0 { dpi_x } else { 0 };
+        (hmon, dpi)
     }
 }
 
@@ -1019,8 +1238,9 @@ enum ScaleMode {
 }
 
 struct Source {
-    /// Pixels at either native size or max (pre-rendered) size.
-    pixels: Vec<u32>,
+    /// Pixels at either native size or max (pre-rendered) size. The vector
+    /// arrow path shares one cached `Arc` buffer across pops.
+    pixels: Arc<Vec<u32>>,
     px_w: u32,
     px_h: u32,
     base_w: u32,
@@ -1030,72 +1250,92 @@ struct Source {
     mode: ScaleMode,
 }
 
+/// Build the render source for `image` at `max_scale`. Returns the source and
+/// the overlay's maximum `(width, height)` in physical pixels.
+fn build_source(image: CursorImage, max_scale: f32) -> (Source, u32, u32) {
+    let (base_w, base_h) = image.base_size();
+    let (hs_x, hs_y) = image.hotspot();
+    let max_w = ((base_w as f32 * max_scale).ceil() as u32).max(1);
+    let max_h = ((base_h as f32 * max_scale).ceil() as u32).max(1);
+
+    let source = match image {
+        CursorImage::Bitmap {
+            width,
+            height,
+            pixels,
+            ..
+        } => Source {
+            pixels: Arc::new(pixels),
+            px_w: width,
+            px_h: height,
+            base_w,
+            base_h,
+            hotspot_x: hs_x as f32,
+            hotspot_y: hs_y as f32,
+            mode: ScaleMode::UpscaleNative,
+        },
+        CursorImage::VectorArrow { .. } => Source {
+            // Render once at peak size (cached across pops); frames
+            // area-downscale from this supersampled buffer.
+            pixels: cached_vector_arrow(max_w, max_h),
+            px_w: max_w,
+            px_h: max_h,
+            base_w,
+            base_h,
+            hotspot_x: hs_x as f32,
+            hotspot_y: hs_y as f32,
+            mode: ScaleMode::DownscaleHiRes,
+        },
+    };
+    (source, max_w, max_h)
+}
+
+fn cursor_pos() -> io::Result<POINT> {
+    let mut pt = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut pt) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(pt)
+}
+
 /// A running pop animation. Exists only between trigger and settle.
 pub struct Animator {
     overlay: Overlay,
     source: Source,
     max_scale: f32,
     hold_ms: f32,
-    start_ms: u64,
+    /// High-resolution start reference (`Instant` is QPC-backed on Windows).
+    started: Instant,
+    /// Compositor/Instant pacer; lives only as long as the pop.
+    pacer: FramePacer,
+    /// Monitor + effective DPI the current source/overlay was built for.
+    monitor: HMONITOR,
+    dpi: u32,
 }
 
 impl Animator {
     /// Snapshot the current cursor and spin up the overlay for one
-    /// animation. Call [`Animator::step`] roughly every `FRAME_INTERVAL_MS`
-    /// and drop the animator when `step` returns `false`.
+    /// animation. Call [`Animator::step`] on a high-resolution schedule and
+    /// drop the animator when `step` returns `false`.
+    /// `now_ms` is only used for debug logging; timing uses `Instant`.
     pub fn start(max_scale: f32, hold_ms: u32, now_ms: u64) -> io::Result<Self> {
         dlog!("overlay: Animator::start max_scale={max_scale} hold_ms={hold_ms} now_ms={now_ms}");
         let image = capture_cursor_image();
-        Self::with_image(image, max_scale, hold_ms, now_ms)
+        Self::with_image(image, max_scale, hold_ms)
     }
 
     /// Same as [`Animator::start`] but with an explicit image (testable
     /// without reading the live system cursor).
-    pub fn with_image(
-        image: CursorImage,
-        max_scale: f32,
-        hold_ms: u32,
-        now_ms: u64,
-    ) -> io::Result<Self> {
+    pub fn with_image(image: CursorImage, max_scale: f32, hold_ms: u32) -> io::Result<Self> {
         let max_scale = if max_scale.is_finite() {
             max_scale.clamp(1.05, 8.0)
         } else {
             3.5
         };
         let hold_ms = (hold_ms.min(5000)) as f32;
-        let (base_w, base_h) = image.base_size();
-        let (hs_x, hs_y) = image.hotspot();
-        let max_w = ((base_w as f32 * max_scale).ceil() as u32).max(1);
-        let max_h = ((base_h as f32 * max_scale).ceil() as u32).max(1);
-
-        let source = match image {
-            CursorImage::Bitmap {
-                width,
-                height,
-                pixels,
-                ..
-            } => Source {
-                pixels,
-                px_w: width,
-                px_h: height,
-                base_w,
-                base_h,
-                hotspot_x: hs_x as f32,
-                hotspot_y: hs_y as f32,
-                mode: ScaleMode::UpscaleNative,
-            },
-            CursorImage::VectorArrow { .. } => Source {
-                // Render once at peak size; frames area-downscale from here.
-                pixels: render_vector_arrow(max_w, max_h),
-                px_w: max_w,
-                px_h: max_h,
-                base_w,
-                base_h,
-                hotspot_x: hs_x as f32,
-                hotspot_y: hs_y as f32,
-                mode: ScaleMode::DownscaleHiRes,
-            },
-        };
+        let (source, max_w, max_h) = build_source(image, max_scale);
+        let (base_w, base_h) = (source.base_w, source.base_h);
+        let (hs_x, hs_y) = (source.hotspot_x, source.hotspot_y);
 
         let overlay = match Overlay::new(max_w, max_h) {
             Ok(o) => o,
@@ -1104,34 +1344,107 @@ impl Animator {
                 return Err(e);
             }
         };
+
+        let (monitor, dpi) = match cursor_pos() {
+            Ok(pt) => monitor_and_dpi_at(pt),
+            Err(e) => {
+                dlog!("overlay: GetCursorPos at start failed: {e}");
+                (null_mut(), 0)
+            }
+        };
         dlog!(
-            "overlay: animator ready base={base_w}x{base_h} max={max_w}x{max_h} hotspot=({hs_x},{hs_y}) scale={max_scale} hold_ms={hold_ms}"
+            "overlay: animator ready base={base_w}x{base_h} max={max_w}x{max_h} hotspot=({hs_x},{hs_y}) scale={max_scale} hold_ms={hold_ms} monitor=0x{:X} dpi={dpi}",
+            monitor as usize
         );
         Ok(Self {
             overlay,
             source,
             max_scale,
             hold_ms,
-            start_ms: now_ms,
+            started: Instant::now(),
+            pacer: FramePacer::new(),
+            monitor,
+            dpi,
         })
     }
 
-    /// Advance the animation to `now_ms`. Returns `false` when the cursor
-    /// has fully shrunk back to 1.0x â€” the caller should then drop the
-    /// animator (freeing the window and all GDI handles).
-    pub fn step(&mut self, now_ms: u64) -> bool {
-        let elapsed = now_ms.saturating_sub(self.start_ms) as f32;
+    /// Advance the animation to the current high-resolution time. Returns
+    /// `false` when the cursor has fully settled back to 1.0x — the caller
+    /// should then drop the animator (freeing the window and all GDI handles).
+    pub fn step(&mut self) -> bool {
+        let elapsed = self.started.elapsed().as_secs_f32() * 1000.0;
         let Some(scale) = scale_at(elapsed, self.max_scale, self.hold_ms) else {
             return false;
         };
         if let Err(e) = self.render(scale) {
             // Keep animating: a single dropped frame must not freeze the pop.
-            dlog!("overlay: frame at {elapsed:.0} ms (scale {scale:.2}x) failed: {e}");
+            dlog!("overlay: frame at {elapsed:.1} ms (scale {scale:.2}x) failed: {e}");
         }
         true
     }
 
+    /// Pause until the next frame is due: `DwmFlush` when DWM composition is
+    /// available, otherwise an `Instant` deadline. Only called while active.
+    pub fn wait_next_frame(&mut self) {
+        self.pacer.wait_next_frame();
+    }
+
+    /// If the cursor crossed to another monitor or that monitor's DPI changed
+    /// mid-pop, re-snapshot the cursor at its new physical size and rebuild
+    /// the source/overlay. The animation clock is untouched, so the scale
+    /// continues smoothly from where it was.
+    fn rebase_if_monitor_changed(&mut self, pt: POINT) {
+        let (hmon, dpi) = monitor_and_dpi_at(pt);
+        let mon_changed = !hmon.is_null() && !self.monitor.is_null() && hmon != self.monitor;
+        let dpi_changed = dpi != 0 && self.dpi != 0 && dpi != self.dpi;
+        let old_dpi = self.dpi;
+        if !hmon.is_null() {
+            self.monitor = hmon;
+        }
+        if dpi != 0 {
+            self.dpi = dpi;
+        }
+        if !(mon_changed || dpi_changed) {
+            return;
+        }
+        let new_dpi = if dpi != 0 { dpi } else { old_dpi };
+        dlog!(
+            "anim: mid-animation {} change (dpi {old_dpi}->{new_dpi}) - rebasing cursor snapshot/overlay",
+            if mon_changed { "monitor/DPI" } else { "DPI" }
+        );
+
+        let image = capture_cursor_image();
+        let (new_source, max_w, max_h) = build_source(image, self.max_scale);
+        let (base_w, base_h) = (new_source.base_w, new_source.base_h);
+        if max_w != self.overlay.cap_w || max_h != self.overlay.cap_h {
+            match Overlay::new(max_w, max_h) {
+                Ok(o) => self.overlay = o,
+                Err(e) => {
+                    dlog!(
+                        "anim: rebase Overlay::new({max_w}x{max_h}) failed: {e} - keeping previous overlay/source"
+                    );
+                    return;
+                }
+            }
+        }
+        self.source = new_source;
+        dlog!(
+            "anim: rebased overlay base={base_w}x{base_h} max={max_w}x{max_h} dpi={new_dpi} at cursor ({},{})",
+            pt.x,
+            pt.y
+        );
+    }
+
     fn render(&mut self, scale: f32) -> io::Result<()> {
+        let pt = match cursor_pos() {
+            Ok(p) => p,
+            Err(e) => {
+                dlog!("overlay: GetCursorPos failed: {e}");
+                return Err(e);
+            }
+        };
+        self.rebase_if_monitor_changed(pt);
+
         let s = &self.source;
         let tw = ((s.base_w as f32 * scale).round() as u32)
             .max(1)
@@ -1141,22 +1454,18 @@ impl Animator {
             .min(self.overlay.cap_h);
 
         let pixels = match s.mode {
-            ScaleMode::UpscaleNative => resize_bilinear(&s.pixels, s.px_w, s.px_h, tw, th),
-            ScaleMode::DownscaleHiRes => resize_area(&s.pixels, s.px_w, s.px_h, tw, th),
+            ScaleMode::UpscaleNative => {
+                resize_bilinear(s.pixels.as_slice(), s.px_w, s.px_h, tw, th)
+            }
+            ScaleMode::DownscaleHiRes => {
+                resize_area(s.pixels.as_slice(), s.px_w, s.px_h, tw, th)
+            }
         };
 
         // Keep the visual hotspot under the real cursor position.
         let hx = s.hotspot_x * (tw as f32 / s.base_w as f32);
         let hy = s.hotspot_y * (th as f32 / s.base_h as f32);
 
-        let mut pt = POINT { x: 0, y: 0 };
-        unsafe {
-            if GetCursorPos(&mut pt) == 0 {
-                let err = io::Error::last_os_error();
-                dlog!("overlay: GetCursorPos failed: {err}");
-                return Err(err);
-            }
-        }
         let dst_x = pt.x - hx.round() as i32;
         let dst_y = pt.y - hy.round() as i32;
         self.overlay.present(&pixels, tw, th, dst_x, dst_y)
@@ -1191,7 +1500,7 @@ mod tests {
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, DIB_RGB_COLORS,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, DestroyIcon, LoadCursorW, HICON, IDC_ARROW,
+        CreateIconIndirect, DestroyIcon, LoadCursorW, HICON, IDC_ARROW, IDC_WAIT,
     };
 
     /// A custom cursor created entirely in memory (no files, no registry, no
@@ -1785,13 +2094,17 @@ mod tests {
         assert!((scale_at(GROW_MS + hold / 2.0, max, hold).unwrap() - max).abs() < 1e-5);
         assert!((scale_at(GROW_MS + hold - 0.001, max, hold).unwrap() - max).abs() < 1e-3);
 
-        // Shrink: eases in (slow start), then settles softly onto 1.0x.
+        // Shrink: starts with zero velocity (eases in), can't snap on the
+        // first frame, then springs down and settles softly onto 1.0x.
         let shrink_start = GROW_MS + hold;
         let quarter = scale_at(shrink_start + SHRINK_MS * 0.25, max, hold).unwrap();
-        // Ease-in-out cubic at t=0.25 removes only 4 * 0.25^3 = 1/16 of the growth.
-        let expected = max - (max - 1.0) * 4.0 * 0.25f32.powi(3);
+        let expected = max - (max - 1.0) * spring_ease(0.25);
         assert!((quarter - expected).abs() < 1e-4, "{quarter} vs {expected}");
-        assert!(quarter > max - (max - 1.0) * 0.25, "shrink must ease in");
+        let tiny = scale_at(shrink_start + SHRINK_MS * 0.02, max, hold).unwrap();
+        assert!(
+            max - tiny < (max - 1.0) * 0.01,
+            "shrink must start with ~zero velocity ({tiny})"
+        );
 
         let mut prev = max;
         let mut t = shrink_start + 1.0;
@@ -1808,6 +2121,135 @@ mod tests {
         assert!(scale_at(total, max, hold).is_none());
         assert!(scale_at(total + 50.0, max, hold).is_none());
         assert!(scale_at(-1.0, max, hold).is_none());
+    }
+
+    #[test]
+    fn spring_ease_starts_crisply_and_lands_without_snap() {
+        assert_eq!(spring_ease(0.0), 0.0);
+        assert_eq!(spring_ease(1.0), 1.0);
+        // Zero initial velocity: almost nothing happens in the first slice.
+        assert!(
+            spring_ease(0.02) < 0.01,
+            "spring must start softly: {}",
+            spring_ease(0.02)
+        );
+        // Zero landing velocity: the last slice adds almost nothing, so the
+        // hand-off to hold / destruction never snaps.
+        assert!(
+            1.0 - spring_ease(0.98) < 0.002,
+            "spring must land softly: {}",
+            spring_ease(0.98)
+        );
+        // Crisp acceleration through the middle (well past linear).
+        let mid = spring_ease(0.5);
+        assert!(mid > 0.75 && mid < 0.95, "mid={mid}");
+        // Monotonic, bounded, never overshoots after normalization.
+        let mut prev = 0.0;
+        for i in 0..=1000 {
+            let v = spring_ease(i as f32 / 1000.0);
+            assert!(v >= prev - 1e-6, "spring went backwards at i={i}");
+            assert!((0.0..=1.0).contains(&v), "spring out of range at i={i}: {v}");
+            prev = v;
+        }
+    }
+
+    #[test]
+    fn scale_timeline_has_no_snap_at_phase_boundaries() {
+        let max = 3.5f32;
+        let hold = 450.0f32;
+        let total = GROW_MS + hold + SHRINK_MS;
+        // No jump at the very start: after 1 ms the cursor is still ~1.0x.
+        let started = scale_at(1.0, max, hold).unwrap();
+        assert!(started - 1.0 < 0.01, "grow start jumped to {started}");
+        // No jump at the grow -> hold hand-off.
+        let almost_peak = scale_at(GROW_MS - 0.001, max, hold).unwrap();
+        assert!((almost_peak - max).abs() < 1e-3, "grow end {almost_peak}");
+        // No jump at the hold -> settle hand-off.
+        let shrink_start = GROW_MS + hold;
+        let just_shrinking = scale_at(shrink_start + 0.001, max, hold).unwrap();
+        assert!((just_shrinking - max).abs() < 1e-3, "shrink start {just_shrinking}");
+        // No jump into the final 1.0x frame / destruction.
+        let almost_done = scale_at(total - 0.001, max, hold).unwrap();
+        assert!(almost_done - 1.0 < 1e-3, "final settle {almost_done}");
+    }
+
+    #[test]
+    fn arrow_only_filter_skips_hand_ibeam_and_other_non_arrow_cursors() {
+        unsafe {
+            let arrow = LoadCursorW(null_mut(), IDC_ARROW);
+            let hand = LoadCursorW(null_mut(), IDC_HAND);
+            let ibeam = LoadCursorW(null_mut(), IDC_IBEAM);
+            let wait = LoadCursorW(null_mut(), IDC_WAIT);
+            assert!(!arrow.is_null() && !hand.is_null() && !ibeam.is_null() && !wait.is_null());
+
+            let kind_arrow = classify_cursor_handle(arrow, arrow, hand, ibeam);
+            let kind_hand = classify_cursor_handle(hand, arrow, hand, ibeam);
+            let kind_ibeam = classify_cursor_handle(ibeam, arrow, hand, ibeam);
+            let kind_wait = classify_cursor_handle(wait, arrow, hand, ibeam);
+            assert_eq!(kind_arrow, CursorKind::Arrow);
+            assert_eq!(kind_hand, CursorKind::Hand);
+            assert_eq!(kind_ibeam, CursorKind::IBeam);
+            assert_eq!(kind_wait, CursorKind::Other);
+
+            // arrow_only_pop = true: only the arrow may pop.
+            assert!(should_pop_cursor(true, kind_arrow));
+            assert!(!should_pop_cursor(true, kind_hand), "IDC_HAND must be skipped");
+            assert!(!should_pop_cursor(true, kind_ibeam), "IDC_IBEAM must be skipped");
+            assert!(!should_pop_cursor(true, kind_wait), "IDC_WAIT must be skipped");
+            assert!(
+                !should_pop_cursor(true, CursorKind::Unavailable),
+                "hidden/unreadable cursor must be skipped"
+            );
+            // Also check the first two directly by claimed kind.
+            assert!(!should_pop_cursor(true, CursorKind::Hand));
+            assert!(!should_pop_cursor(true, CursorKind::IBeam));
+
+            // arrow_only_pop = false: every cursor kind pops again.
+            for kind in [
+                kind_arrow,
+                kind_hand,
+                kind_ibeam,
+                kind_wait,
+                CursorKind::Unavailable,
+            ] {
+                assert!(should_pop_cursor(false, kind), "{kind:?} should pop when filter is off");
+            }
+
+            // Null handle is classified as unavailable.
+            assert_eq!(
+                classify_cursor_handle(null_mut(), arrow, hand, ibeam),
+                CursorKind::Unavailable
+            );
+            // Null reference handles never panic and fall through to Other.
+            assert_eq!(
+                classify_cursor_handle(wait, null_mut(), null_mut(), null_mut()),
+                CursorKind::Other
+            );
+        }
+    }
+
+    #[test]
+    fn vector_arrow_cache_reuses_supersampled_buffer_for_same_dimensions() {
+        let a = cached_vector_arrow(37, 41);
+        let b = cached_vector_arrow(37, 41);
+        assert!(Arc::ptr_eq(&a, &b), "same size must reuse the cached render");
+        assert_eq!(a.len(), 37 * 41);
+
+        // Different dimensions miss and replace the single entry.
+        let c = cached_vector_arrow(43, 47);
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert_eq!(c.len(), 43 * 47);
+        let d = cached_vector_arrow(43, 47);
+        assert!(Arc::ptr_eq(&c, &d));
+
+        // Cached pixels match a direct render, and building a Source for a
+        // vector image shares the cached buffer instead of re-rendering.
+        let (src, mw, mh) = build_source(CursorImage::vector_arrow(10, 10), 4.0);
+        assert_eq!((mw, mh), (40, 40));
+        assert_eq!(src.mode, ScaleMode::DownscaleHiRes);
+        let again = cached_vector_arrow(40, 40);
+        assert!(Arc::ptr_eq(&src.pixels, &again));
+        assert_eq!(*again, render_vector_arrow(40, 40));
     }
 
     #[test]
