@@ -103,6 +103,9 @@ pub struct ShakeDetector {
     segs: Vec<Seg>,
     params: Params,
     last_trigger_ms: Option<u64>,
+    /// Reject reinflate deltas timestamped before this instant (set when
+    /// entering `Shrink` so stale pre-shrink swings can never bounce back).
+    reinflate_after_ms: u64,
 }
 
 /// Horizontal-dominant diagonal distance for a bucket: preserves full speed on
@@ -138,6 +141,7 @@ impl ShakeDetector {
                 cooldown_ms,
             },
             last_trigger_ms: None,
+            reinflate_after_ms: 0,
         }
     }
 
@@ -147,6 +151,13 @@ impl ShakeDetector {
         self.segs.clear();
     }
 
+    /// Flush buffered swings and ignore any reinflate delta timestamped before
+    /// `since_ms` (prevents stale queued swings from bouncing `Shrink` -> `Grow`).
+    pub fn arm_reinflate_after(&mut self, since_ms: u64) {
+        self.reset();
+        self.reinflate_after_ms = since_ms;
+    }
+
     /// Clear buffered motion and cooldown (e.g. when the user pauses/resumes,
     /// after an animation settles, or after a trigger is rejected/filtered)
     /// so the next valid burst is evaluated fresh instead of returning
@@ -154,6 +165,7 @@ impl ShakeDetector {
     pub fn reset_all(&mut self) {
         self.reset();
         self.last_trigger_ms = None;
+        self.reinflate_after_ms = 0;
         if self.buckets.capacity() > 64 {
             self.buckets.shrink_to(32);
         }
@@ -232,12 +244,15 @@ impl ShakeDetector {
     /// a stricter velocity and per-swing displacement floor so stopping-hand
     /// deceleration or micro-jitter during `Shrink` can never falsely reinflate.
     pub fn push_reinflate(&mut self, dx: f32, dy: f32, t_ms: u64) -> bool {
+        if t_ms < self.reinflate_after_ms {
+            return false;
+        }
         if !self.ingest_delta(dx, dy, t_ms) {
             return false;
         }
         let needed = self.params.min_reversals.min(2);
-        let min_vel = self.params.min_velocity * 1.15;
-        let min_swing_dist = (self.params.min_step_px * 3.0).max(12.0);
+        let min_vel = self.params.min_velocity * 1.35;
+        let min_swing_dist = (self.params.min_step_px * 4.0).max(14.0);
         self.evaluate_with_reversals(t_ms, needed, min_vel, min_swing_dist, false, true)
             == PushOutcome::Triggered
     }
@@ -1078,6 +1093,30 @@ mod tests {
             assert!(!vert.push(dx, 35.0, t));
             t += 10;
         }
+    }
+
+    #[test]
+    fn arm_reinflate_after_ignores_stale_pre_shrink_swings_and_accepts_fresh_burst() {
+        let mut det = default_detector();
+        // Arm at t = 2000 ms (when Shrink starts).
+        det.arm_reinflate_after(2_000);
+
+        // Stale pre-shrink high-velocity swings queued before 2000 ms are ignored.
+        assert!(!det.push_reinflate(25.0, 0.0, 1_960));
+        assert!(!det.push_reinflate(-25.0, 0.0, 1_975));
+        assert!(!det.push_reinflate(25.0, 0.0, 1_990));
+
+        // Mild deceleration swings (>= 2000 ms) below tightened 1.35x vel / 14px dist
+        // also stay ignored.
+        assert!(!det.push_reinflate(12.0, 0.0, 2_010));
+        assert!(!det.push_reinflate(-12.0, 0.0, 2_022));
+        assert!(!det.push_reinflate(12.0, 0.0, 2_034));
+
+        // Fresh high-velocity alternating burst >= 2000 ms triggers reinflate.
+        det.reset();
+        assert!(!det.push_reinflate(20.0, 0.0, 2_100));
+        assert!(!det.push_reinflate(-20.0, 0.0, 2_112));
+        assert!(det.push_reinflate(20.0, 0.0, 2_124));
     }
 
     #[test]

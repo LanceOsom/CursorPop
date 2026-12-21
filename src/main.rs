@@ -45,8 +45,8 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MessageBoxW, PeekMessageW, SetProcessDPIAware, TranslateMessage,
-    MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, PM_REMOVE, SW_SHOWNORMAL, WM_INPUT,
-    WM_QUIT,
+    MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, PM_REMOVE, SW_SHOWNORMAL,
+    WM_CONTEXTMENU, WM_INPUT, WM_QUIT, WM_RBUTTONUP,
 };
 
 use config::Config;
@@ -287,7 +287,7 @@ fn run() {
                     // Stamp the delta with when Windows actually posted it
                     // (msg.time), not when we got around to it: input that
                     // queued behind the modal tray menu is stale, not "fast".
-                    let age = (now as u32).wrapping_sub(msg.time) as u64;
+                    let age = message_age_ms(now, msg.time);
                     let t_ms = now.saturating_sub(age);
                     dlog!(
                         "loop: WM_INPUT wParam=0x{:X} (code {} = {}) age={age} ms",
@@ -321,7 +321,7 @@ fn run() {
                             // re-inflation on a short follow-up burst.
                             raw_input::drain_into(|d| {
                                 a.notify_motion(d.dx as f32, d.dy as f32, d.t_ms);
-                                if a.is_shrinking() {
+                                if a.can_reinflate() {
                                     if detector.push_reinflate(d.dx as f32, d.dy as f32, d.t_ms) {
                                         let obs = overlay::observe_active_cursor();
                                         if !overlay::should_pop_cursor(cfg.arrow_only_pop, obs.kind)
@@ -400,6 +400,21 @@ fn run() {
                     // ---- Everything else (tray callbacks, menu, etc.) ----
                     let is_tray_callback =
                         msg.hwnd == tray_hwnd && msg.message == tray::TRAY_CALLBACK_MSG;
+                    if animator.is_some()
+                        && is_modal_tray_menu_trigger(
+                            msg.hwnd,
+                            tray_hwnd,
+                            msg.message,
+                            msg.lParam,
+                        )
+                    {
+                        // Never leave an overlay frozen on screen behind a modal TrackPopupMenu.
+                        animator = None;
+                        last_anim_end_ms = GetTickCount64();
+                        raw_input::clear();
+                        detector.reset_all();
+                        dlog!("anim: cancelled overlay before opening modal tray menu");
+                    }
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
 
@@ -487,7 +502,9 @@ fn run() {
                 }
                 // Idle path handled exactly one blocking message; loop back
                 // to either block again or render a newly started pop.
-                if was_idle {
+                // Also exit the drain loop immediately if `animator` was
+                // cleared mid-drain so we never enter GetMessageW unexpectedly.
+                if was_idle || animator.is_none() {
                     break;
                 }
             }
@@ -500,6 +517,7 @@ fn run() {
             if let Some(a) = animator.as_mut() {
                 // High-resolution elapsed time (`Instant` / QPC) drives the
                 // spring; no WM_TIMER quantization.
+                let prev_phase = a.phase_kind();
                 let finished = !a.step();
                 if finished {
                     // Dropping the animator destroys the layered window,
@@ -518,6 +536,19 @@ fn run() {
                         "anim: animation settled - overlay destroyed and high-res pacer dropped (no timer at idle)"
                     );
                 } else {
+                    let next_phase = a.phase_kind();
+                    if prev_phase != next_phase {
+                        match next_phase {
+                            timeline::PhaseKind::Shrink => {
+                                detector.arm_reinflate_after(GetTickCount64());
+                            }
+                            timeline::PhaseKind::Hold
+                            | timeline::PhaseKind::Grow
+                            | timeline::PhaseKind::Done => {
+                                detector.reset();
+                            }
+                        }
+                    }
                     // Wait for the next frame slot: DwmFlush when composition
                     // is available, otherwise an Instant deadline (~16.7 ms).
                     // Messages queue briefly and are drained at loop top.
@@ -708,7 +739,82 @@ fn open_in_default_editor(path: &Path) {
     }
 }
 
+/// Compute non-negative message age in ms from 64-bit `GetTickCount64()` and
+/// 32-bit `MSG.time`, guarding against wrap-around if `msg.time` ticks slightly
+/// ahead of `now_ms`.
+fn message_age_ms(now_ms: u64, msg_time_u32: u32) -> u64 {
+    let signed = (now_ms as u32).wrapping_sub(msg_time_u32) as i32;
+    if signed > 0 {
+        signed as u64
+    } else {
+        0
+    }
+}
+
+/// True when a message will open the modal `TrackPopupMenu` on the tray window.
+fn is_modal_tray_menu_trigger(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    tray_hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    lparam: isize,
+) -> bool {
+    hwnd == tray_hwnd
+        && msg == tray::TRAY_CALLBACK_MSG
+        && matches!((lparam & 0xFFFF) as u32, WM_RBUTTONUP | WM_CONTEXTMENU)
+}
+
 /// UTF-16, NUL-terminated.
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_age_handles_normal_lag_zero_and_ahead_of_clock_wrap() {
+        assert_eq!(message_age_ms(10_000, 9_950), 50);
+        assert_eq!(message_age_ms(10_000, 10_000), 0);
+        // If `msg.time` ticks slightly ahead of `now`, age clamps to 0 (not ~49 days).
+        assert_eq!(message_age_ms(10_000, 10_025), 0);
+        // Across the 32-bit tick wrap boundary.
+        assert_eq!(message_age_ms((u32::MAX as u64) + 21, u32::MAX - 9), 30);
+    }
+
+    #[test]
+    fn detects_modal_tray_menu_triggers_only() {
+        let tray = 0x100usize as windows_sys::Win32::Foundation::HWND;
+        let other = 0x200usize as windows_sys::Win32::Foundation::HWND;
+        assert!(is_modal_tray_menu_trigger(
+            tray,
+            tray,
+            tray::TRAY_CALLBACK_MSG,
+            WM_RBUTTONUP as isize
+        ));
+        assert!(is_modal_tray_menu_trigger(
+            tray,
+            tray,
+            tray::TRAY_CALLBACK_MSG,
+            WM_CONTEXTMENU as isize
+        ));
+        assert!(!is_modal_tray_menu_trigger(
+            other,
+            tray,
+            tray::TRAY_CALLBACK_MSG,
+            WM_RBUTTONUP as isize
+        ));
+        assert!(!is_modal_tray_menu_trigger(
+            tray,
+            tray,
+            WM_INPUT,
+            WM_RBUTTONUP as isize
+        ));
+        assert!(!is_modal_tray_menu_trigger(
+            tray,
+            tray,
+            tray::TRAY_CALLBACK_MSG,
+            0
+        ));
+    }
 }

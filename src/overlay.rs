@@ -44,9 +44,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     UpdateLayeredWindow, WindowFromPoint, CURSORINFO, CURSOR_SHOWING, CURSOR_SUPPRESSED, HCURSOR,
     HWND_TOPMOST, ICONINFO, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM,
     IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_UPARROW, IDC_WAIT,
-    IMAGE_CURSOR, LR_LOADFROMFILE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
-    ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    IMAGE_CURSOR, LR_LOADFROMFILE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::dlog;
@@ -55,7 +55,7 @@ use crate::imaging::{
     resize_area_into, resize_bicubic_into, scaled_base_for_dpi, ShadowLayout, ShadowScratch,
     DEFAULT_SHADOW_OPACITY,
 };
-use crate::timeline::{PopConfig, PopTimeline};
+use crate::timeline::{PhaseKind, PopConfig, PopTimeline};
 
 /// Fallback pacing interval when DWM composition / `DwmFlush` is unavailable.
 pub const FALLBACK_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
@@ -1024,10 +1024,20 @@ impl Overlay {
             Ok(())
         }
     }
+
+    fn hide(&mut self) {
+        if !self.hwnd.is_null() {
+            unsafe {
+                ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+        self.shown = false;
+    }
 }
 
 impl Drop for Overlay {
     fn drop(&mut self) {
+        self.hide();
         unsafe {
             if !self.old_bmp.is_null() {
                 SelectObject(self.mem_dc, self.old_bmp);
@@ -1183,6 +1193,16 @@ fn cursor_pos() -> io::Result<POINT> {
     Ok(pt)
 }
 
+fn is_valid_active_scale(scale: f32, phase: PhaseKind) -> bool {
+    if !scale.is_finite() || scale < 1.0 || scale > 8.0 + 1e-3 {
+        return false;
+    }
+    if phase == PhaseKind::Shrink && scale <= 1.0 + 1e-4 {
+        return false;
+    }
+    true
+}
+
 /// A running pop animation. Exists only between trigger and settle.
 pub struct Animator {
     overlay: Overlay,
@@ -1191,6 +1211,7 @@ pub struct Animator {
     max_scale: f32,
     drop_shadow: bool,
     timeline: PopTimeline,
+    pop_started_at: Instant,
     last_tick: Instant,
     shrink_started_at: Option<Instant>,
     consecutive_render_errors: u32,
@@ -1293,6 +1314,7 @@ impl Animator {
             max_scale,
             drop_shadow: pop.drop_shadow,
             timeline,
+            pop_started_at: now,
             last_tick: now,
             shrink_started_at: None,
             consecutive_render_errors: 0,
@@ -1308,44 +1330,117 @@ impl Animator {
     }
 
     pub fn notify_motion(&mut self, dx: f32, dy: f32, t_ms: u64) {
-        self.timeline.notify_raw_delta(dx, dy, t_ms);
+        if self.timeline.notify_raw_delta(dx, dy, t_ms) {
+            dlog!(
+                "phase: Hold refresh elapsed_ms={:.1} scale={:.3}x",
+                self.timeline.pop_elapsed_ms(),
+                self.timeline.current_scale()
+            );
+        }
     }
 
-    pub fn is_shrinking(&self) -> bool {
-        self.timeline.is_shrinking()
+    pub fn phase_kind(&self) -> PhaseKind {
+        self.timeline.phase_kind()
+    }
+
+    pub fn can_reinflate(&self) -> bool {
+        self.timeline.can_reinflate()
     }
 
     pub fn reinflate(&mut self) -> bool {
         let ok = self.timeline.reinflate();
         if ok && !self.timeline.is_shrinking() {
             self.shrink_started_at = None;
+            dlog!(
+                "phase: Shrink -> Grow (reinflate) elapsed_ms={:.1} scale={:.3}x",
+                self.timeline.pop_elapsed_ms(),
+                self.timeline.current_scale()
+            );
         }
         ok
     }
 
+    fn abort_and_hide(&mut self, reason: &str) -> bool {
+        dlog!(
+            "phase: Watchdog/Error abort ({reason}) elapsed_ms={:.1} scale={:.3}x",
+            self.timeline.pop_elapsed_ms(),
+            self.timeline.current_scale()
+        );
+        self.timeline.force_done();
+        self.overlay.hide();
+        false
+    }
+
     /// Advance and present one frame. Returns `false` when the animation is
-    /// finished, aborted by `arrow_only_pop`, capped by the shrink watchdog,
-    /// or terminated after repeated Win32 render failures.
+    /// finished, aborted by `arrow_only_pop`, capped by the shrink/pop watchdog,
+    /// or terminated after Win32 render failures — unconditionally hiding the
+    /// layered window on every `false` return.
     pub fn step(&mut self) -> bool {
         let now = Instant::now();
-        let dt_ms = now.duration_since(self.last_tick).as_secs_f32() * 1000.0;
+        let raw_dt_ms = now.saturating_duration_since(self.last_tick).as_secs_f32() * 1000.0;
+        let dt_ms = if raw_dt_ms.is_finite() && raw_dt_ms > 0.0 {
+            raw_dt_ms
+        } else {
+            0.0
+        };
         self.last_tick = now;
 
+        let pop_wall_ms = now.saturating_duration_since(self.pop_started_at).as_secs_f32() * 1000.0;
+        if !pop_wall_ms.is_finite() || pop_wall_ms >= self.timeline.max_pop_wall_ms() {
+            return self.abort_and_hide("pop_wall_clock_cap");
+        }
+
+        let prev_phase = self.timeline.phase_kind();
         let Some(scale) = self.timeline.advance(dt_ms) else {
+            dlog!(
+                "phase: Shrink -> Done elapsed_ms={:.1} scale=1.000x",
+                self.timeline.pop_elapsed_ms()
+            );
+            self.overlay.hide();
             return false;
         };
+        let next_phase = self.timeline.phase_kind();
+        if prev_phase != next_phase {
+            match (prev_phase, next_phase) {
+                (PhaseKind::Grow, PhaseKind::Hold) => dlog!(
+                    "phase: Grow -> Hold elapsed_ms={:.1} scale={scale:.3}x",
+                    self.timeline.pop_elapsed_ms()
+                ),
+                (PhaseKind::Hold, PhaseKind::Shrink) => dlog!(
+                    "phase: Hold -> Shrink elapsed_ms={:.1} scale={scale:.3}x",
+                    self.timeline.pop_elapsed_ms()
+                ),
+                (PhaseKind::Grow, PhaseKind::Shrink) => dlog!(
+                    "phase: Grow -> Shrink elapsed_ms={:.1} scale={scale:.3}x",
+                    self.timeline.pop_elapsed_ms()
+                ),
+                _ => dlog!(
+                    "phase: {prev_phase:?} -> {next_phase:?} elapsed_ms={:.1} scale={scale:.3}x",
+                    self.timeline.pop_elapsed_ms()
+                ),
+            }
+        }
 
-        // Hard monotonic wall-clock watchdog: Shrink can never outlive shrink_ms.
-        if self.timeline.is_shrinking() {
-            let started = *self.shrink_started_at.get_or_insert(now);
-            let wall_ms = now.duration_since(started).as_secs_f32() * 1000.0;
-            if wall_ms >= self.timeline.shrink_ms() + SHRINK_WATCHDOG_GRACE_MS {
+        if !is_valid_active_scale(scale, next_phase) {
+            if next_phase == PhaseKind::Shrink && scale.is_finite() && scale >= 1.0 {
                 dlog!(
-                    "anim: shrink watchdog forced teardown after {wall_ms:.1} ms (shrink_ms={})",
-                    self.timeline.shrink_ms()
+                    "phase: Shrink -> Done elapsed_ms={:.1} scale=1.000x",
+                    self.timeline.pop_elapsed_ms()
                 );
                 self.timeline.force_done();
+                self.overlay.hide();
                 return false;
+            }
+            return self.abort_and_hide("invalid_scale");
+        }
+
+        // Hard monotonic wall-clock watchdog: Shrink can never outlive shrink_ms.
+        if next_phase == PhaseKind::Shrink {
+            let started = *self.shrink_started_at.get_or_insert(now);
+            let wall_ms = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+            if !wall_ms.is_finite() || wall_ms >= self.timeline.shrink_ms() + SHRINK_WATCHDOG_GRACE_MS
+            {
+                return self.abort_and_hide("shrink_watchdog");
             }
         } else {
             self.shrink_started_at = None;
@@ -1359,11 +1454,16 @@ impl Animator {
                     "overlay: GetCursorPos failed ({}/{MAX_CONSECUTIVE_RENDER_ERRORS}): {e}",
                     self.consecutive_render_errors
                 );
-                return self.consecutive_render_errors < MAX_CONSECUTIVE_RENDER_ERRORS;
+                if next_phase == PhaseKind::Shrink
+                    || self.consecutive_render_errors >= MAX_CONSECUTIVE_RENDER_ERRORS
+                {
+                    return self.abort_and_hide("GetCursorPos");
+                }
+                return true;
             }
         };
         if self.track_live_cursor && !self.sync_live_cursor(pt) {
-            return false;
+            return self.abort_and_hide("sync_live_cursor");
         }
         if let Err(e) = self.render_at(pt, scale) {
             self.consecutive_render_errors += 1;
@@ -1371,7 +1471,12 @@ impl Animator {
                 "overlay: frame failed ({}/{MAX_CONSECUTIVE_RENDER_ERRORS}, scale {scale:.2}x): {e}",
                 self.consecutive_render_errors
             );
-            return self.consecutive_render_errors < MAX_CONSECUTIVE_RENDER_ERRORS;
+            if next_phase == PhaseKind::Shrink
+                || self.consecutive_render_errors >= MAX_CONSECUTIVE_RENDER_ERRORS
+            {
+                return self.abort_and_hide("UpdateLayeredWindow");
+            }
+            return true;
         }
         self.consecutive_render_errors = 0;
         true
@@ -1814,6 +1919,28 @@ mod tests {
             evaluate_transition(false, CursorKind::Hand, 0xB, 0xA, false, false),
             TransitionAction::Rebase
         );
+    }
+
+    #[test]
+    fn scale_validation_guards_non_finite_out_of_range_and_shrink_epsilon() {
+        assert!(!is_valid_active_scale(f32::NAN, PhaseKind::Grow));
+        assert!(!is_valid_active_scale(f32::INFINITY, PhaseKind::Shrink));
+        assert!(!is_valid_active_scale(0.99, PhaseKind::Grow));
+        assert!(!is_valid_active_scale(8.5, PhaseKind::Hold));
+        assert!(is_valid_active_scale(1.0, PhaseKind::Grow));
+        assert!(!is_valid_active_scale(1.0, PhaseKind::Shrink));
+        assert!(!is_valid_active_scale(1.00005, PhaseKind::Shrink));
+        assert!(is_valid_active_scale(1.01, PhaseKind::Shrink));
+        assert!(is_valid_active_scale(3.5, PhaseKind::Hold));
+    }
+
+    #[test]
+    fn overlay_hide_and_drop_succeeds_cleanly() {
+        let mut overlay = Overlay::new(16, 16).expect("overlay creation");
+        overlay.shown = true;
+        overlay.hide();
+        assert!(!overlay.shown);
+        drop(overlay);
     }
 
     #[test]

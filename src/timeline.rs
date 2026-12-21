@@ -6,13 +6,14 @@
 //!   refreshes only while continued oscillating shake energy is observed,
 //!   bounded by a hard maximum hold ceiling so normal linear mouse movement
 //!   can never pin the cursor enlarged indefinitely.
-//! * **Shrink (`230 ms` default):** smooth cubic ease-in-out (smoothstep
-//!   `3t^2 - 2t^3`) that departs gently from `Hold`, glides symmetrically
-//!   through the middle (`50%` at `t = 0.5`), reaches exact `1.0x` at
-//!   `t = 1.0` with zero sticky tail, and unconditionally transitions to
-//!   [`PopPhase::Done`] once `elapsed >= shrink_ms`.
+//! * **Shrink (`230 ms` default):** normalized critically damped settle
+//!   (`ζ = 1.0`, `ω = 7.0`) that starts moving immediately on frame 1 with no
+//!   hesitant pause, reaches exact `1.0x` at `t = 1.0` with zero sticky tail,
+//!   and unconditionally transitions to [`PopPhase::Done`] once
+//!   `elapsed >= shrink_ms`.
 //! * **Mid-Shrink Re-Inflation:** smoothly re-enters `Grow` from the current
-//!   instantaneous scale with proportional remaining duration.
+//!   instantaneous scale with proportional remaining duration, gated by
+//!   visible shrink progress, a per-pop reinflate cap, and a wall-clock cap.
 //!
 //! No Win32 dependency; exercised directly by deterministic unit tests.
 
@@ -20,9 +21,17 @@
 pub const DEFAULT_GROW_MS: f32 = 150.0;
 /// Default velocity-aware hold duration (ms) once shake energy subsides.
 pub const DEFAULT_HOLD_MS: f32 = 600.0;
-/// Default smooth cubic ease-in-out shrink duration (ms).
+/// Default normalized critically damped shrink duration (ms).
 pub const DEFAULT_SHRINK_MS: f32 = 230.0;
 
+/// Decay rate of the critically damped (`ζ = 1.0`) shrink spring over `[0, 1]`.
+const SHRINK_SPRING_OMEGA: f32 = 7.0;
+/// Maximum number of mid-shrink re-inflations allowed within a single pop.
+const MAX_REINFLATES_PER_POP: u8 = 3;
+/// Minimum fraction of `shrink_ms` that must elapse before reinflate is allowed.
+const MIN_REINFLATE_SHRINK_FRAC: f32 = 0.20;
+/// Maximum normalized remaining scale fraction (`0..=1`) allowing reinflate.
+const MAX_REINFLATE_SCALE_FRAC: f32 = 0.90;
 /// Minimum measurement window (ms) for hold-refresh velocity so a single raw
 /// delta cannot compute an artificial speed spike from a 0 ms interval.
 const HOLD_ENERGY_WINDOW_MS: u64 = 35;
@@ -38,12 +47,12 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
-/// Smooth cubic ease-in-out (smoothstep `3t^2 - 2t^3`) remaining scale fraction
-/// on `[0, 1]`: `1.0` at `t = 0` (`max_scale`), `0.5` at `t = 0.5`, and exact
-/// `0.0` at `t = 1` (`1.0x`).
+/// Normalized critically damped (`ζ = 1.0`, `ω = 7.0`) remaining scale fraction
+/// on `[0, 1]`: `1.0` at `t = 0` (`max_scale`), crisp immediate departure,
+/// monotonic descent, and exact `0.0` at `t = 1` (`1.0x`).
 ///
-/// Zero-velocity start and finish eliminate both abrupt drops out of `Hold`
-/// and long asymptotic sticky tails.
+/// Uses `(f(t) - f(1)) / (1 - f(1))` where `f(t) = (1 + ωt)e^(-ωt)`, eliminating
+/// both hesitant smoothstep pauses and long asymptotic sticky tails.
 #[inline]
 pub fn shrink_remaining_fraction(t: f32) -> f32 {
     if !t.is_finite() || t >= 1.0 {
@@ -52,8 +61,13 @@ pub fn shrink_remaining_fraction(t: f32) -> f32 {
     if t <= 0.0 {
         return 1.0;
     }
-    let ease = t * t * (3.0 - 2.0 * t);
-    (1.0 - ease).clamp(0.0, 1.0)
+    let f = |u: f32| {
+        let x = SHRINK_SPRING_OMEGA * u;
+        (1.0 + x) * (-x).exp()
+    };
+    let f1 = f(1.0);
+    let denom = 1.0 - f1;
+    ((f(t) - f1) / denom).clamp(0.0, 1.0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -78,6 +92,14 @@ impl Default for PopConfig {
             hold_refresh_velocity: 450.0,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhaseKind {
+    Grow,
+    Hold,
+    Shrink,
+    Done,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -105,9 +127,12 @@ pub struct PopTimeline {
     hold_ms: f32,
     max_hold_total_ms: f32,
     shrink_ms: f32,
+    max_pop_total_ms: f32,
     hold_refresh_velocity: f32,
     phase: PopPhase,
     current_scale: f32,
+    pop_elapsed_ms: f32,
+    reinflate_count: u8,
     energy_window_start_ms: Option<u64>,
     energy_dist: f32,
     energy_last_dir: i8,
@@ -147,19 +172,24 @@ impl PopTimeline {
         } else {
             450.0
         };
-        // Hard upper bound on continuous hold extension so even sustained
-        // shaking eventually settles cleanly.
+        // Scale hold ceiling proportionally with `hold_ms` (capped at 1500 ms,
+        // never truncating an explicit `hold_ms > 1500`).
         let max_hold_total_ms = if hold_ms > 0.0 {
-            (hold_ms * 3.0).max(hold_ms + 1200.0).min(5000.0)
+            (hold_ms * 3.0).min(1500.0).max(hold_ms)
         } else {
             0.0
         };
+        let single_pass_ms = grow_ms + max_hold_total_ms + shrink_ms;
+        let max_pop_total_ms = (single_pass_ms * 2.5)
+            .max(single_pass_ms + 1000.0)
+            .min(10_000.0);
         Self {
             max_scale,
             grow_ms,
             hold_ms,
             max_hold_total_ms,
             shrink_ms,
+            max_pop_total_ms,
             hold_refresh_velocity,
             phase: PopPhase::Grow {
                 start_scale: 1.0,
@@ -167,6 +197,8 @@ impl PopTimeline {
                 elapsed_ms: 0.0,
             },
             current_scale: 1.0,
+            pop_elapsed_ms: 0.0,
+            reinflate_count: 0,
             energy_window_start_ms: None,
             energy_dist: 0.0,
             energy_last_dir: 0,
@@ -178,8 +210,45 @@ impl PopTimeline {
         matches!(self.phase, PopPhase::Shrink { .. })
     }
 
+    pub fn phase_kind(&self) -> PhaseKind {
+        match self.phase {
+            PopPhase::Grow { .. } => PhaseKind::Grow,
+            PopPhase::Hold { .. } => PhaseKind::Hold,
+            PopPhase::Shrink { .. } => PhaseKind::Shrink,
+            PopPhase::Done => PhaseKind::Done,
+        }
+    }
+
     pub fn shrink_ms(&self) -> f32 {
         self.shrink_ms
+    }
+
+    pub fn pop_elapsed_ms(&self) -> f32 {
+        self.pop_elapsed_ms
+    }
+
+    pub fn max_pop_wall_ms(&self) -> f32 {
+        self.max_pop_total_ms + self.shrink_ms + 100.0
+    }
+
+    /// True only when `Shrink` has made visible progress, scale has descended
+    /// below the peak plateau, and neither the reinflate count nor the total
+    /// pop-duration cap has been reached.
+    pub fn can_reinflate(&self) -> bool {
+        let PopPhase::Shrink { elapsed_ms } = self.phase else {
+            return false;
+        };
+        if self.reinflate_count >= MAX_REINFLATES_PER_POP
+            || self.pop_elapsed_ms >= self.max_pop_total_ms
+        {
+            return false;
+        }
+        if elapsed_ms < self.shrink_ms * MIN_REINFLATE_SHRINK_FRAC {
+            return false;
+        }
+        let span = (self.max_scale - 1.0).max(1e-4);
+        let scale_frac = ((self.current_scale.clamp(1.0, self.max_scale) - 1.0) / span).clamp(0.0, 1.0);
+        scale_frac <= MAX_REINFLATE_SCALE_FRAC
     }
 
     /// Hard terminal transition used by the wall-clock watchdog if external
@@ -200,7 +269,6 @@ impl PopTimeline {
         self.phase
     }
 
-    #[cfg(test)]
     pub fn current_scale(&self) -> f32 {
         self.current_scale
     }
@@ -222,6 +290,9 @@ impl PopTimeline {
         } else {
             0.0
         };
+        if !matches!(self.phase, PopPhase::Done) {
+            self.pop_elapsed_ms += remain;
+        }
         loop {
             match self.phase {
                 PopPhase::Grow {
@@ -260,7 +331,11 @@ impl PopTimeline {
                     remaining_ms,
                     total_elapsed_ms,
                 } => {
-                    let cap_left = (self.max_hold_total_ms - total_elapsed_ms).max(0.0);
+                    let cap_left = if self.pop_elapsed_ms >= self.max_pop_total_ms {
+                        0.0
+                    } else {
+                        (self.max_hold_total_ms - total_elapsed_ms).max(0.0)
+                    };
                     let effective_rem = remaining_ms.min(cap_left);
                     if remain < effective_rem {
                         self.current_scale = self.max_scale;
@@ -298,11 +373,15 @@ impl PopTimeline {
     }
 
     /// Refresh the hold countdown if `speed_cps` meets `hold_refresh_velocity`.
-    /// Never affects `Grow`, `Shrink`, or `Done`, and respects the hard
-    /// `max_hold_total_ms` cap.
-    pub fn notify_motion_speed(&mut self, speed_cps: f32) {
-        if !speed_cps.is_finite() || speed_cps < self.hold_refresh_velocity {
-            return;
+    /// Never affects `Grow`, `Shrink`, or `Done`, and respects both
+    /// `max_hold_total_ms` and `max_pop_total_ms`. Returns `true` iff
+    /// `remaining_ms` actually increased.
+    pub fn notify_motion_speed(&mut self, speed_cps: f32) -> bool {
+        if !speed_cps.is_finite()
+            || speed_cps < self.hold_refresh_velocity
+            || self.pop_elapsed_ms >= self.max_pop_total_ms
+        {
+            return false;
         }
         if let PopPhase::Hold {
             remaining_ms,
@@ -311,9 +390,13 @@ impl PopTimeline {
         {
             let cap_left = (self.max_hold_total_ms - *total_elapsed_ms).max(0.0);
             if cap_left > 0.0 {
-                *remaining_ms = self.hold_ms.min(cap_left);
+                let prev = *remaining_ms;
+                let next = self.hold_ms.min(cap_left);
+                *remaining_ms = next;
+                return next > prev + 1e-3;
             }
         }
+        false
     }
 
     /// Accumulate raw mouse deltas during `Hold` and refresh the hold countdown
@@ -322,16 +405,17 @@ impl PopTimeline {
     ///
     /// Normal linear pointer aiming toward a UI target will NOT keep `Hold`
     /// alive, and `Shrink` is never extended or modified by raw motion.
-    pub fn notify_raw_delta(&mut self, dx: f32, dy: f32, t_ms: u64) {
+    /// Returns `true` iff `Hold` was actually refreshed.
+    pub fn notify_raw_delta(&mut self, dx: f32, dy: f32, t_ms: u64) -> bool {
         if !matches!(self.phase, PopPhase::Hold { .. }) {
-            return;
+            return false;
         }
         if !dx.is_finite() || !dy.is_finite() {
-            return;
+            return false;
         }
         let ax = dx.abs();
         if ax < HOLD_MIN_STEP_COUNTS {
-            return;
+            return false;
         }
         let step = dx.hypot(dy.abs().min(ax));
         let start = match self.energy_window_start_ms {
@@ -353,44 +437,48 @@ impl PopTimeline {
 
         let win_ms = t_ms.saturating_sub(start);
         if win_ms >= HOLD_ENERGY_WINDOW_MS {
+            let mut refreshed = false;
             if self.energy_reversals >= 1 {
                 let speed = self.energy_dist * 1000.0 / win_ms as f32;
-                self.notify_motion_speed(speed);
+                refreshed = self.notify_motion_speed(speed);
             }
             self.energy_window_start_ms = Some(t_ms);
             self.energy_dist = 0.0;
             self.energy_reversals = 0;
+            return refreshed;
         }
+        false
     }
 
     /// Smoothly re-inflate back toward `max_scale` from the current scale if
-    /// shrinking (or refresh `Hold` within its cap). Never snaps to `1.0x`.
+    /// shrinking (or refresh `Hold` within its cap). Never snaps to `1.0x`,
+    /// never jumps directly from `Shrink` back into `Hold`, and enforces
+    /// visible shrink progress plus per-pop/wall-clock caps.
     pub fn reinflate(&mut self) -> bool {
         match self.phase {
             PopPhase::Shrink { .. } => {
+                if !self.can_reinflate() {
+                    return false;
+                }
                 let s = self.current_scale.clamp(1.0, self.max_scale);
                 let span = (self.max_scale - 1.0).max(1e-4);
                 let frac = ((s - 1.0) / span).clamp(0.0, 1.0);
+                self.reinflate_count = self.reinflate_count.saturating_add(1);
                 self.reset_hold_energy();
-                if frac >= 0.995 {
-                    self.current_scale = self.max_scale;
-                    self.phase = PopPhase::Hold {
-                        remaining_ms: self.hold_ms,
-                        total_elapsed_ms: 0.0,
-                    };
-                } else {
-                    self.phase = PopPhase::Grow {
-                        start_scale: s,
-                        duration_ms: (self.grow_ms * (1.0 - frac)).max(25.0),
-                        elapsed_ms: 0.0,
-                    };
-                }
+                self.phase = PopPhase::Grow {
+                    start_scale: s,
+                    duration_ms: (self.grow_ms * (1.0 - frac)).max(25.0),
+                    elapsed_ms: 0.0,
+                };
                 true
             }
             PopPhase::Hold {
                 remaining_ms,
                 total_elapsed_ms,
             } => {
+                if self.pop_elapsed_ms >= self.max_pop_total_ms {
+                    return false;
+                }
                 let cap_left = (self.max_hold_total_ms - total_elapsed_ms).max(0.0);
                 if cap_left <= 0.0 {
                     return false;
@@ -444,7 +532,7 @@ mod tests {
         }
         assert!((tl.advance(9.0).unwrap() - max).abs() < 1e-5);
 
-        // Shrink: 230 ms smooth cubic ease-in-out glide back to exact 1.0x.
+        // Shrink: 230 ms critically damped (omega=7) glide back to exact 1.0x.
         let first_shrink = tl.advance(2.0).unwrap();
         assert!(max - first_shrink < (max - 1.0) * 0.01, "soft departure from hold");
         let mut prev = first_shrink;
@@ -463,33 +551,142 @@ mod tests {
     }
 
     #[test]
-    fn ease_in_out_shrink_curve_is_symmetric_monotonic_and_has_no_cliff_or_tail() {
+    fn critically_damped_omega7_shrink_departs_immediately_and_hits_exact_bounds() {
         assert_eq!(shrink_remaining_fraction(0.0), 1.0);
         assert_eq!(shrink_remaining_fraction(-0.5), 1.0);
         assert_eq!(shrink_remaining_fraction(1.0), 0.0);
         assert_eq!(shrink_remaining_fraction(1.5), 0.0);
         assert_eq!(shrink_remaining_fraction(f32::NAN), 0.0);
 
-        // First-half drop must be balanced (50%, never a >65% cliff).
-        let mid = shrink_remaining_fraction(0.5);
-        assert!((mid - 0.5).abs() < 1e-6, "expected 0.5 at midpoint, got {mid}");
-        assert!(1.0 - mid <= 0.65, "first-half drop must not exceed 65%");
+        // Immediate crisp departure: >= 25% of the shrink travel completes by t=0.15.
+        let drop_15 = 1.0 - shrink_remaining_fraction(0.15);
+        assert!(
+            drop_15 >= 0.25,
+            "expected immediate departure (>=0.25 at t=0.15), got {drop_15}"
+        );
 
-        // Symmetry: rem(t) + rem(1 - t) == 1.0 across the full curve.
         let mut prev = 1.0f32;
         for step in 1..=100 {
             let t = step as f32 / 100.0;
             let v = shrink_remaining_fraction(t);
-            let sym = shrink_remaining_fraction(1.0 - t);
             assert!(v <= prev + 1e-6, "non-monotonic at t={t}: {v} > {prev}");
             assert!((0.0..=1.0).contains(&v));
-            assert!(
-                (v + sym - 1.0).abs() < 1e-5,
-                "asymmetry at t={t}: {v} + {sym} != 1.0"
-            );
             prev = v;
         }
         assert_eq!(prev, 0.0);
+    }
+
+    #[test]
+    fn short_hold_scales_max_hold_proportionally_without_flat_floor() {
+        let short = PopTimeline::new(3.5, 140.0, 100.0, 120.0, 450.0);
+        assert_eq!(short.max_hold_total_ms, 300.0);
+
+        let default_hold = PopTimeline::new(3.5, 150.0, 600.0, 230.0, 450.0);
+        assert_eq!(default_hold.max_hold_total_ms, 1500.0);
+
+        let long_hold = PopTimeline::new(3.5, 150.0, 2000.0, 230.0, 450.0);
+        assert_eq!(long_hold.max_hold_total_ms, 2000.0);
+
+        // Verify continuous oscillating shaking cannot hold a 100 ms pop open past 300 ms.
+        let mut tl = PopTimeline::new(3.5, 140.0, 100.0, 120.0, 450.0);
+        tl.advance(140.0); // enter Hold
+        for i in 0..31 {
+            let t = 1_000 + i * 10;
+            let dx = if (i / 2) % 2 == 0 { 15.0 } else { -15.0 };
+            tl.notify_raw_delta(dx, 0.0, t);
+            tl.advance(10.0);
+        }
+        assert!(
+            tl.is_shrinking() || tl.is_done(),
+            "100 ms hold must exit into Shrink by 300 ms, phase={:?}",
+            tl.phase()
+        );
+    }
+
+    #[test]
+    fn reinflate_requires_visible_shrink_progress_and_caps_total_reinflations() {
+        let mut tl = PopTimeline::new(3.5, 140.0, 100.0, 120.0, 450.0);
+        tl.advance(140.0); // grow
+        tl.advance(100.0); // hold
+
+        // Early Shrink (frame 1, < 20% elapsed / > 90% scale) must reject reinflate.
+        assert!(tl.advance(5.0).is_some());
+        assert!(tl.is_shrinking());
+        assert!(!tl.can_reinflate());
+        assert!(!tl.reinflate(), "early Shrink must not bounce back into Grow/Hold");
+
+        // Advance past visible shrink threshold -> up to 3 reinflations allowed,
+        // always entering Grow (never directly jumping to Hold).
+        assert!(tl.advance(45.0).is_some());
+        assert!(tl.can_reinflate());
+        assert!(tl.reinflate());
+        assert!(matches!(tl.phase(), PopPhase::Grow { .. }));
+
+        for _ in 1..MAX_REINFLATES_PER_POP {
+            while !matches!(tl.phase(), PopPhase::Hold { .. }) {
+                assert!(tl.advance(5.0).is_some());
+            }
+            while !tl.is_shrinking() {
+                assert!(tl.advance(5.0).is_some());
+            }
+            tl.advance(50.0); // visible Shrink progress
+            assert!(tl.is_shrinking());
+            assert!(tl.can_reinflate());
+            assert!(tl.reinflate());
+            assert!(matches!(tl.phase(), PopPhase::Grow { .. }));
+        }
+
+        // 4th reinflation attempt must be rejected unconditionally.
+        while !matches!(tl.phase(), PopPhase::Hold { .. }) {
+            assert!(tl.advance(5.0).is_some());
+        }
+        while !tl.is_shrinking() {
+            assert!(tl.advance(5.0).is_some());
+        }
+        tl.advance(50.0); // visible Shrink progress
+        assert!(tl.is_shrinking());
+        assert!(!tl.can_reinflate());
+        assert!(!tl.reinflate(), "4th reinflate must be rejected");
+
+        // Must drain to Done cleanly.
+        let mut rem = 0.0f32;
+        while tl.advance(10.0).is_some() {
+            rem += 10.0;
+            assert!(rem <= 200.0);
+        }
+        assert!(tl.is_done());
+
+        // Wall-clock `max_pop_total_ms` also blocks Hold refresh past the cap.
+        let mut capped = PopTimeline::new(3.5, 140.0, 100.0, 120.0, 450.0);
+        capped.advance(140.0); // enter Hold
+        capped.pop_elapsed_ms = capped.max_pop_total_ms;
+        assert!(!capped.notify_motion_speed(2000.0));
+        assert!(!capped.reinflate());
+        capped.advance(1.0);
+        assert!(capped.is_shrinking());
+    }
+
+    #[test]
+    fn notify_raw_delta_returns_true_only_when_hold_actually_refreshes() {
+        let mut tl = PopTimeline::new(3.5, 150.0, 600.0, 230.0, 450.0);
+        assert!(!tl.notify_raw_delta(20.0, 0.0, 100), "Grow must not refresh");
+        tl.advance(150.0); // enter Hold
+        tl.advance(200.0); // remaining_ms = 400.0
+
+        // Linear fast move must not refresh Hold.
+        let mut any_linear = false;
+        for i in 0..8 {
+            any_linear |= tl.notify_raw_delta(15.0, 0.0, 1_000 + i * 10);
+        }
+        assert!(!any_linear, "linear movement must not report Hold refresh");
+
+        // Oscillating fast reversal after >= 35 ms window reports true.
+        let mut refreshed = false;
+        let deltas = [20.0f32, -20.0, 20.0, -20.0, 20.0];
+        for (i, &dx) in deltas.iter().enumerate() {
+            refreshed |= tl.notify_raw_delta(dx, 0.0, 2_000 + i as u64 * 12);
+        }
+        assert!(refreshed, "oscillating shake in Hold must report refresh=true");
     }
 
     #[test]
@@ -533,7 +730,7 @@ mod tests {
             matches!(osc.phase(), PopPhase::Hold { .. }),
             "active oscillating shake should extend Hold past 600 ms"
         );
-        // Continuing past the hard hold cap (1800 ms) must still force Shrink -> Done.
+        // Continuing past the hard hold cap (1500 ms) must still force Shrink -> Done.
         for i in 90..350 {
             let t = 2_000 + i * 10;
             let dir = if (i / 2) % 2 == 0 { 15.0 } else { -15.0 };
