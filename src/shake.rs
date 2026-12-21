@@ -1208,8 +1208,8 @@ mod tests {
             }
             panic!("expected shake trigger for amp={amp}");
         };
-        let gentle = run_amp(7.0);
-        let moderate = run_amp(18.0);
+        let gentle = run_amp(13.0);
+        let moderate = run_amp(24.0);
         let fast = run_amp(45.0);
         assert!(
             gentle < moderate && moderate < fast,
@@ -1217,5 +1217,51 @@ mod tests {
         );
         assert!(gentle >= 550.0, "gentle={gentle}");
         assert!(fast >= 4200.0, "fast={fast}");
+    }
+
+    #[test]
+    fn fast_one_direction_flick_and_skewed_swipe_return_not_wiggle() {
+        // Fast one-way flick with tiny < 12-count opposing tremor never triggers.
+        let mut flick = default_detector();
+        for (i, &dx) in [60.0f32, -5.0, 60.0, -5.0, 60.0, -5.0].iter().enumerate() {
+            assert!(
+                flick
+                    .push_detailed_peek(dx, 0.0, 1_000 + i as u64 * 12)
+                    .trigger()
+                    .is_none(),
+                "one-way flick with tiny tremor must not trigger"
+            );
+        }
+
+        // Skewed forward swipe with >= 12-count backtracks fails total_path >= 2.2 * net_disp.
+        let mut skewed = default_detector();
+        let mut last = PushOutcome::Idle;
+        for (i, &dx) in [120.0f32, -15.0, 120.0, -15.0].iter().enumerate() {
+            last = skewed.push_detailed_peek(dx, 0.0, 2_000 + i as u64 * 12);
+            assert!(last.trigger().is_none());
+        }
+        match last {
+            PushOutcome::NotWiggle {
+                net_disp,
+                total_path,
+            } => {
+                assert!((net_disp - 210.0).abs() < 0.01, "net_disp={net_disp}");
+                assert!((total_path - 270.0).abs() < 0.01, "total_path={total_path}");
+                assert_eq!(last.kind(), "not_wiggle");
+            }
+            other => panic!("expected NotWiggle, got {other:?}"),
+        }
+
+        // push_reinflate enforces the same wiggle filter.
+        let mut re = default_detector();
+        assert!(re.push_reinflate(120.0, 0.0, 3_000).is_none());
+        assert!(re.push_reinflate(-18.0, 0.0, 3_012).is_none());
+        assert!(re.push_reinflate(120.0, 0.0, 3_024).is_none());
+
+        // Control: genuine back-and-forth wiggle triggers reinflate cleanly.
+        let mut ok = default_detector();
+        assert!(ok.push_reinflate(24.0, 0.0, 4_000).is_none());
+        assert!(ok.push_reinflate(-24.0, 0.0, 4_012).is_none());
+        assert!(ok.push_reinflate(24.0, 0.0, 4_024).is_some());
     }
 }

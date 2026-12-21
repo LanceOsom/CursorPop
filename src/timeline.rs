@@ -783,12 +783,12 @@ mod tests {
     #[test]
     fn apple_like_timeline_grow_hold_shrink_curves() {
         assert_eq!(DEFAULT_GROW_MS, 150.0);
-        assert_eq!(DEFAULT_HOLD_MS, 550.0);
-        assert_eq!(DEFAULT_SHRINK_MS, 240.0);
+        assert_eq!(DEFAULT_HOLD_MS, 220.0);
+        assert_eq!(DEFAULT_SHRINK_MS, 140.0);
 
         let max = 3.5f32;
         let mut tl =
-            PopTimeline::new(max, DEFAULT_GROW_MS, DEFAULT_HOLD_MS, DEFAULT_SHRINK_MS, 450.0);
+            PopTimeline::new(max, DEFAULT_GROW_MS, DEFAULT_HOLD_MS, DEFAULT_SHRINK_MS, 550.0);
 
         // Grow: snappy cubic ease-out, monotonic, cushions into peak.
         let mut prev = 1.0;
@@ -807,14 +807,14 @@ mod tests {
         }
         assert!((prev - max).abs() < 1e-4, "must land at max_scale ({prev})");
 
-        // Hold: steady at max_scale for 550 ms.
-        for _ in 0..54 {
+        // Hold: steady at max_scale for 220 ms.
+        for _ in 0..21 {
             let s = tl.advance(10.0).unwrap();
             assert!((s - max).abs() < 1e-5);
         }
         assert!((tl.advance(9.0).unwrap() - max).abs() < 1e-5);
 
-        // Shrink: 240 ms critically damped (omega=7) glide back to exact 1.0x.
+        // Shrink: 140 ms critically damped (omega=4.5) glide back to exact 1.0x.
         let first_shrink = tl.advance(2.0).unwrap();
         assert!(max - first_shrink < (max - 1.0) * 0.01, "soft departure from hold");
         let mut prev = first_shrink;
@@ -826,25 +826,30 @@ mod tests {
             prev = s;
             shrunk += 10.0;
         }
-        assert!(prev < 1.05, "nearly settled near end ({prev})");
+        assert!(prev < 1.10, "nearly settled near end ({prev})");
         assert!(tl.advance(20.0).is_none(), "finishes cleanly");
         assert!(tl.is_done());
         assert_eq!(tl.current_scale(), 1.0);
     }
 
     #[test]
-    fn critically_damped_omega7_shrink_departs_immediately_and_hits_exact_bounds() {
+    fn critically_damped_omega45_shrink_decelerates_gradually_and_hits_exact_bounds() {
         assert_eq!(shrink_remaining_fraction(0.0), 1.0);
         assert_eq!(shrink_remaining_fraction(-0.5), 1.0);
         assert_eq!(shrink_remaining_fraction(1.0), 0.0);
         assert_eq!(shrink_remaining_fraction(1.5), 0.0);
         assert_eq!(shrink_remaining_fraction(f32::NAN), 0.0);
 
-        // Immediate crisp departure: >= 25% of the shrink travel completes by t=0.15.
+        // Gradual omega=4.5 departure: smooth start and even mid-descent (no front-loaded crawl).
         let drop_15 = 1.0 - shrink_remaining_fraction(0.15);
         assert!(
-            drop_15 >= 0.25,
-            "expected immediate departure (>=0.25 at t=0.15), got {drop_15}"
+            (0.12..=0.22).contains(&drop_15),
+            "expected gradual omega=4.5 departure (0.12..=0.22 at t=0.15), got {drop_15}"
+        );
+        let drop_50 = 1.0 - shrink_remaining_fraction(0.5);
+        assert!(
+            (0.60..=0.80).contains(&drop_50),
+            "expected even mid-descent (0.60..=0.80 at t=0.50), got {drop_50}"
         );
 
         let mut prev = 1.0f32;
@@ -1240,7 +1245,7 @@ mod tests {
 
         let mut tl = PopTimeline::from_config(&cfg, partial_vel);
         assert!((tl.advance(150.0).unwrap() - expected_target).abs() < 1e-4);
-        assert!((tl.advance(550.0).unwrap() - expected_target).abs() < 1e-4);
+        assert!((tl.advance(DEFAULT_HOLD_MS).unwrap() - expected_target).abs() < 1e-4);
 
         let mut prev = expected_target;
         let mut elapsed = 0.0f32;
@@ -1258,5 +1263,41 @@ mod tests {
         assert!(tl.advance(20.0).is_none());
         assert!(tl.is_done());
         assert_eq!(tl.current_scale(), 1.0);
+    }
+
+    #[test]
+    fn mid_pop_one_way_flick_and_jitter_never_refresh_hold_or_ratchet() {
+        let cfg = PopConfig::default();
+        let mut tl = PopTimeline::from_config(&cfg, 550.0);
+        assert!((tl.advance(150.0).unwrap() - 1.45).abs() < 1e-4);
+        assert!((tl.advance(100.0).unwrap() - 1.45).abs() < 1e-4);
+        assert!(matches!(tl.phase(), PopPhase::Hold { .. }));
+
+        // Fast one-way flick with tiny < 12-count opposing tremor.
+        for (i, &dx) in [80.0f32, -5.0, 80.0, -5.0, 80.0].iter().enumerate() {
+            let upd = tl.notify_raw_delta_detailed(dx, 0.0, 1_000 + i as u64 * 12);
+            assert!(!upd.hold_refreshed, "one-way flick tremor must not refresh Hold");
+            assert!(!upd.ratcheted, "one-way flick tremor must not ratchet scale");
+        }
+        assert!((tl.target_scale() - 1.45).abs() < 1e-4);
+
+        // Skewed forward swipe with >= 12-count backtracks failing 2.2x path ratio.
+        for (i, &dx) in [100.0f32, -15.0, 100.0, -15.0].iter().enumerate() {
+            let upd = tl.notify_raw_delta_detailed(dx, 0.0, 2_000 + i as u64 * 12);
+            assert!(!upd.hold_refreshed, "skewed swipe must not refresh Hold");
+            assert!(!upd.ratcheted, "skewed swipe must not ratchet scale");
+        }
+        assert!((tl.target_scale() - 1.45).abs() < 1e-4);
+
+        // Control: genuine back-and-forth wiggle ratchets upward and refreshes Hold.
+        let mut ratcheted = false;
+        let mut refreshed = false;
+        for (i, &dx) in [40.0f32, -40.0, 40.0, -40.0].iter().enumerate() {
+            let upd = tl.notify_raw_delta_detailed(dx, 0.0, 3_000 + i as u64 * 12);
+            ratcheted |= upd.ratcheted;
+            refreshed |= upd.hold_refreshed;
+        }
+        assert!(ratcheted && tl.target_scale() > 1.45);
+        assert!(refreshed);
     }
 }
