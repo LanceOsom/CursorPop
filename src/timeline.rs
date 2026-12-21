@@ -2,11 +2,11 @@
 //!
 //! Apple-like shake-to-locate phases:
 //! * **Grow (`150 ms` default):** snappy cubic ease-out (`1 - (1 - t)^3`).
-//! * **Velocity-Aware Hold (`600 ms` default):** stays at `max_scale` and
+//! * **Velocity-Aware Hold (`550 ms` default):** stays at `max_scale` and
 //!   refreshes only while continued oscillating shake energy is observed,
 //!   bounded by a hard maximum hold ceiling so normal linear mouse movement
 //!   can never pin the cursor enlarged indefinitely.
-//! * **Shrink (`230 ms` default):** normalized critically damped settle
+//! * **Shrink (`240 ms` default):** normalized critically damped settle
 //!   (`ζ = 1.0`, `ω = 7.0`) that starts moving immediately on frame 1 with no
 //!   hesitant pause, reaches exact `1.0x` at `t = 1.0` with zero sticky tail,
 //!   and unconditionally transitions to [`PopPhase::Done`] once
@@ -20,9 +20,9 @@
 /// Default cubic ease-out grow duration (ms).
 pub const DEFAULT_GROW_MS: f32 = 150.0;
 /// Default velocity-aware hold duration (ms) once shake energy subsides.
-pub const DEFAULT_HOLD_MS: f32 = 600.0;
+pub const DEFAULT_HOLD_MS: f32 = 550.0;
 /// Default normalized critically damped shrink duration (ms).
-pub const DEFAULT_SHRINK_MS: f32 = 230.0;
+pub const DEFAULT_SHRINK_MS: f32 = 240.0;
 
 /// Decay rate of the critically damped (`ζ = 1.0`) shrink spring over `[0, 1]`.
 const SHRINK_SPRING_OMEGA: f32 = 7.0;
@@ -84,7 +84,7 @@ pub struct PopConfig {
 impl Default for PopConfig {
     fn default() -> Self {
         Self {
-            max_scale: 3.5,
+            max_scale: 4.0,
             grow_ms: DEFAULT_GROW_MS,
             hold_ms: DEFAULT_HOLD_MS,
             shrink_ms: DEFAULT_SHRINK_MS,
@@ -150,7 +150,7 @@ impl PopTimeline {
         let max_scale = if max_scale.is_finite() {
             max_scale.clamp(1.0, 8.0)
         } else {
-            3.5
+            4.0
         };
         let grow_ms = if grow_ms.is_finite() {
             grow_ms.clamp(1.0, 5000.0)
@@ -501,10 +501,10 @@ mod tests {
     #[test]
     fn apple_like_timeline_grow_hold_shrink_curves() {
         assert_eq!(DEFAULT_GROW_MS, 150.0);
-        assert_eq!(DEFAULT_HOLD_MS, 600.0);
-        assert_eq!(DEFAULT_SHRINK_MS, 230.0);
+        assert_eq!(DEFAULT_HOLD_MS, 550.0);
+        assert_eq!(DEFAULT_SHRINK_MS, 240.0);
 
-        let max = 3.5f32;
+        let max = 4.0f32;
         let mut tl =
             PopTimeline::new(max, DEFAULT_GROW_MS, DEFAULT_HOLD_MS, DEFAULT_SHRINK_MS, 450.0);
 
@@ -525,14 +525,14 @@ mod tests {
         }
         assert!((prev - max).abs() < 1e-4, "must land at max_scale ({prev})");
 
-        // Hold: steady at max_scale for 600 ms.
-        for _ in 0..59 {
+        // Hold: steady at max_scale for 550 ms.
+        for _ in 0..54 {
             let s = tl.advance(10.0).unwrap();
             assert!((s - max).abs() < 1e-5);
         }
         assert!((tl.advance(9.0).unwrap() - max).abs() < 1e-5);
 
-        // Shrink: 230 ms critically damped (omega=7) glide back to exact 1.0x.
+        // Shrink: 240 ms critically damped (omega=7) glide back to exact 1.0x.
         let first_shrink = tl.advance(2.0).unwrap();
         assert!(max - first_shrink < (max - 1.0) * 0.01, "soft departure from hold");
         let mut prev = first_shrink;

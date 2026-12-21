@@ -29,14 +29,14 @@ smoothly enlarges the mouse cursor when you shake it in place — the macOS
 
 | Module | Responsibility |
 | --- | --- |
-| `src/main.rs` | Single-threaded message loop (bounded `PeekMessageW` drain while animating), `--debug` parsing, single-instance mutex, DPI awareness, `arrow_only_pop` filter, Test Pop / menu handling, fatal startup dialogs, teardown order |
-| `src/config.rs` | Load / auto-generate `%APPDATA%\CursorPop\config.toml`, `config_version` v7 + backward-compatible v1–v6 migrations (`hold_ms`, `shrink_ms`, untouched legacy sensitivity defaults, `arrow_only_pop`, `drop_shadow`), clamping, commented template |
+| `src/main.rs` | Single-threaded message loop (bounded `PeekMessageW` drain while animating, modal-tray cancel, wrap-safe message age), `--debug` parsing, single-instance mutex, DPI awareness, `arrow_only_pop` live-arrow resolution, Test Pop / menu handling, fatal startup dialogs, teardown order |
+| `src/config.rs` | Load / auto-generate `%APPDATA%\CursorPop\config.toml`, `config_version` v8 + backward-compatible v1–v7 migrations (`max_scale`, `hold_ms`, `shrink_ms`, untouched legacy sensitivity defaults, `arrow_only_pop`, `drop_shadow`), clamping, commented template |
 | `src/raw_input.rs` | Hidden `HWND_MESSAGE` window + `RIDEV_INPUTSINK` registration, explicit relative-flag check, `RAWMOUSE` delta parsing into a bounded queue, error/delta debug logging |
-| `src/shake.rs` | Pure, unit-tested in-place shake detector (ring buffer of 10 ms buckets, 900 ms window, 6000-count box cap / `0.0` disabled, strict direction alternation, apex-pause compensation, diagonal-safe speed, reinflate & transient-filter helpers) |
+| `src/shake.rs` | Pure, unit-tested in-place shake detector (ring buffer of 10 ms buckets, 900 ms window, 6000-count box cap / `0.0` disabled, strict direction alternation, apex-pause compensation, diagonal-safe speed, timestamp-gated `arm_reinflate_after` & tightened `push_reinflate`) |
 | `src/suppress.rs` | `SHQueryUserNotificationState` (D3D fullscreen + presentation mode), read-only Game Mode registry detection + fullscreen foreground check, foreground/running process matching against `ignore_apps`, fail-closed on query errors, short-TTL cached `Suppressor` report for `--debug` |
-| `src/timeline.rs` | Pure, zero-alloc `PopTimeline` state machine (`150 ms` cubic ease-out grow, `600 ms` oscillating-shake-aware capped hold, `230 ms` smooth cubic ease-in-out shrink with unconditional `Done` guarantee, smooth mid-shrink re-inflation) |
+| `src/timeline.rs` | Pure, zero-alloc `PopTimeline` state machine (`150 ms` cubic ease-out grow, `550 ms` oscillating-shake-aware proportionally capped hold, `240 ms` normalized critically damped `ζ = 1.0, ω = 7.0` shrink with unconditional `Done` guarantee, bounded mid-shrink re-inflation) |
 | `src/imaging.rs` | Pure, zero-alloc premultiplied BGRA clamped Catmull-Rom bicubic upscaling, area-average downscaling, opt-in alpha-derived drop shadow, and subpixel hotspot/DPI placement math |
-| `src/overlay.rs` | Win32 cursor observation (`arrow_only_pop`), cursor-agnostic live `HCURSOR` capture (32bpp/24bpp/1bpp + native `.cur` frames), temporary layered window + DIB, `DwmFlush` frame pacing, mid-pop DPI/monitor rebase, shrink watchdog & consecutive render-error teardown |
+| `src/overlay.rs` | Win32 cursor observation (`arrow_only_pop` live `IDC_ARROW` / `OCR_NORMAL` substitution), cursor-agnostic live `HCURSOR` capture (32bpp/24bpp/1bpp + native `.cur` frames), temporary layered window + DIB, `DwmFlush` frame pacing, mid-pop DPI/monitor rebase, shrink & pop wall-clock watchdogs, `SW_HIDE` fail-fast teardown |
 | `src/tray.rs` | `Shell_NotifyIconW` tray icon (loads embedded `IDI_ICON1` resource via `LoadImageW`, falls back to `IDI_APPLICATION`) and right-click menu (Test Pop, Pause/Resume, Open config.toml, Reload Config, Quit) |
 | `src/debug.rs` | `--debug` gate, `%TEMP%\cursorpop-debug.log` sink, `dlog!` macro |
 | `assets/cursorpop.ico` | Multi-size tray/app icon (16/20/24/32/40/48/64 BMP + 256 PNG entries), generated deterministically by `tools/generate_icon.py` |
@@ -118,77 +118,83 @@ shake is evaluated fresh. `suppress_games = false` disables the automatic
 game checks but keeps presentation-mode, foreground `ignore_apps` and
 fail-closed query handling.
 
-### Cursor filtering (`arrow_only_pop`)
+### Cursor handling (`arrow_only_pop`)
 
-`arrow_only_pop = true` (the default) pops **only while the active cursor is
-the arrow**. The active cursor is classified by handle against
-`LoadCursorW(NULL, IDC_ARROW)` / `IDC_HAND` / `IDC_IBEAM`; everything else
-active is treated as non-arrow:
+`arrow_only_pop = true` (the default) keeps pops strictly on the user's
+**active system normal arrow cursor** — never growing an I-beam `|` or link
+hand. The active cursor is classified by handle against
+`LoadCursorW(NULL, IDC_ARROW)` (falling back to `LoadImageW(NULL, OCR_NORMAL,
+IMAGE_CURSOR, 0, 0, LR_SHARED)`), `IDC_HAND`, and `IDC_IBEAM`:
 
-* `IDC_ARROW` → **Arrow** (allowed; custom Windows cursor schemes resolve
-  `IDC_ARROW` to the scheme's arrow handle, so themed arrows still pop).
-* `IDC_HAND` → **Hand** (skipped).
-* `IDC_IBEAM` → **IBeam** (skipped).
-* `IDC_WAIT`, `IDC_APPSTARTING`, resize (`IDC_SIZEWE` / `IDC_SIZENS` /
-  `IDC_SIZEALL`), `IDC_CROSS`, `IDC_NO`, `IDC_UPARROW`, custom app cursors or
-  any other visible non-arrow handle → **Other** (skipped).
+* `IDC_ARROW` → **Arrow** (captured directly; custom Windows cursor schemes
+  resolve `IDC_ARROW` / `OCR_NORMAL` to the scheme's arrow handle, so themed
+  arrows such as `Moga-White-Free` render natively).
+* Visible `IDC_IBEAM`, `IDC_HAND`, `IDC_WAIT`, `IDC_APPSTARTING`, resize
+  (`IDC_SIZEWE` / `IDC_SIZENS` / `IDC_SIZEALL`), `IDC_CROSS`, `IDC_NO`,
+  `IDC_UPARROW`, `IDC_HELP`, or custom app cursors with `CURSOR_SHOWING != 0` →
+  **substituted with the live system `IDC_ARROW` / `OCR_NORMAL` handle**
+  (shakes over text trigger on the first try instead of being rejected, and
+  the substituted arrow's own `xHotspot`/`yHotspot` stays pinned to
+  `GetCursorPos()`).
 * Hidden, null, or `CURSOR_SUPPRESSED` cursor / unreadable `GetCursorInfo` →
-  **Unavailable** (skipped).
+  **Unavailable** (rejected / aborted cleanly).
 
 Cursor validity is checked in a single `GetCursorInfo` call both at trigger
-time and atomically inside `Animator::start` right before overlay creation
-(closing the TOCTOU window where a cursor changed to hand/I-beam between check
-and capture). During an active pop, every frame re-validates the live cursor
-kind, `hCursor`, monitor, effective DPI, and window under the cursor: a
-transition to a non-arrow cursor aborts immediately and drops the overlay,
-while an `hCursor` change, monitor crossing, or DPI hop forces a fresh
-snapshot (mixed-DPI base/hotspot scaling via `GetDpiForSystem` /
-`GetDpiForMonitor`) rather than reusing a prior snapshot. Every rejected
-cursor under `--debug` emits a single-line, zero-allocation log entry with
-its class, static reason (`hand`, `ibeam`, `wait`, `appstarting`, `resize`,
-`crosshair`, `no`, `uparrow`, `help`, `custom_or_other`, `hidden_or_null`),
-handle value, and flags. A skipped trigger does not start an animation, does
-not arm the post-animation guard, and does not reset the animation clock; it
-fully re-arms the detector (clears buffered motion and cooldown) so a
-following valid burst is evaluated fresh. Set `arrow_only_pop = false` to
-restore popping on every cursor kind.
-**Test Pop** deliberately bypasses this filter (as it bypasses shake,
-suppression, pause and the guard) so the overlay pipeline can always be
-exercised on demand.
+time and atomically inside `Animator::start` right before overlay creation.
+During an active pop with `arrow_only_pop = true`, crossing `IDC_ARROW ->
+IDC_IBEAM -> IDC_HAND -> IDC_ARROW` keeps rendering the resolved system arrow
+smoothly with zero abort, bitmap swap, or hotspot jump; crossing monitors or
+changing effective DPI still forces a fresh snapshot (mixed-DPI base/hotspot
+scaling via `GetDpiForSystem` / `GetDpiForMonitor`), and hiding the cursor
+aborts immediately and hides/destroys the overlay. Under `--debug`,
+substitution emits a single zero-allocation log line per raw `HCURSOR` change,
+and hidden/null rejections emit a single log line with class, reason, handle,
+and flags. Set `arrow_only_pop = false` to capture whatever visible `HCURSOR`
+is active.
+**Test Pop** deliberately bypasses shake, suppression, pause, the guard, and
+`arrow_only_pop` so the overlay pipeline can always be exercised on demand.
 
 ### Animation
 
-Apple-like shake-to-locate timing (`config.toml` v7 defaults, customizable):
+Apple-like shake-to-locate timing (`config.toml` v8 defaults, customizable):
 
 * **Grow (`grow_ms`, default `150 ms`):** snappy cubic ease-out pop (fast
-  initial expansion with a soft cushion into `max_scale`).
-* **Velocity-Aware Hold (`hold_ms`, default `600 ms`):** stays at peak size
+  initial expansion with a soft cushion into `max_scale`, default `4.0`).
+* **Velocity-Aware Hold (`hold_ms`, default `550 ms`):** stays at peak size
   and refreshes only while continued **oscillating** shake energy is detected
-  (normal linear pointer aiming does not extend `Hold`, and a hard ceiling caps
-  continuous hold extensions so it always settles).
-* **Shrink (`shrink_ms`, default `230 ms`):** smooth cubic ease-in-out
-  (smoothstep `3t^2 - 2t^3`) that eases gently out of `Hold`, glides
-  symmetrically through the middle (`50%` at `t = 0.5`), reaches exact `1.0x`
-  at `t = 1.0` with zero sticky tail, and unconditionally transitions to `Done`
-  once `elapsed >= shrink_ms`, backed by a monotonic wall-clock shrink watchdog
-  and consecutive render-error teardown so the overlay can never stick on
-  screen.
-* **Smooth Mid-Shrink Re-Inflation:** deliberate fast alternating follow-up
-  shakes during `Shrink` (2-reversal / 3-swing burst via `push_reinflate`,
-  rejecting stopping-hand micro-jitter) transition straight back into `Grow`
-  from the **current instantaneous scale** with proportional remaining duration.
+  (normal linear pointer aiming does not extend `Hold`). The hold ceiling
+  scales proportionally with `hold_ms`: `(hold_ms * 3.0).min(1500.0).max(hold_ms)`.
+* **Shrink (`shrink_ms`, default `240 ms`):** normalized critically damped
+  settle (`ζ = 1.0`, `ω = 7.0`, `(f(t) - f(1)) / (1 - f(1))` where
+  `f(t) = (1 + ωt)e^(-ωt)`) that departs immediately on frame 1 (`>= 25%` drop
+  by `t = 0.15`), reaches exact `1.0x` at `t = 1.0` with zero sticky tail, and
+  unconditionally transitions to `Done` once `elapsed >= shrink_ms`. Backed by
+  a monotonic `shrink_started_at` watchdog, an absolute `pop_started_at`
+  wall-clock cap, `SW_HIDE` teardown on every `false` return and `Drop`, and
+  fail-fast teardown on `GetCursorPos` / `UpdateLayeredWindow` errors during
+  `Shrink`.
+* **Bounded Mid-Shrink Re-Inflation:** deliberate high-velocity alternating
+  follow-up shakes during `Shrink` (2-reversal / 3-swing burst via
+  `push_reinflate` at `1.35x` velocity and `>= 14 px` per swing, gated by
+  `arm_reinflate_after(since_ms)` so stale pre-shrink deltas are ignored)
+  re-enter `Grow` from the **current instantaneous scale** with proportional
+  remaining duration. Requires `>= 20%` of `shrink_ms` elapsed, remaining
+  scale fraction `<= 0.90`, max `3` reinflations per pop, and stays inside
+  `max_pop_total_ms`.
 
 Frames are driven by high-resolution `Instant` (`QueryPerformanceCounter`)
 elapsed time, never `WM_TIMER`. While a pop is active the loop polls input
-without blocking, renders one frame directly into the DIB, samples the
-freshest `GetCursorPos()` immediately before `UpdateLayeredWindow`, then
-waits for the next compositor refresh with `DwmFlush` when DWM composition is
-available (falling back cleanly to an `Instant` deadline ~16.7 ms if
+without blocking (up to `64` messages per frame, breaking immediately if
+`animator` clears mid-drain and cancelling the overlay before modal tray
+menus), renders one frame directly into the DIB, samples the freshest
+`GetCursorPos()` immediately before `UpdateLayeredWindow`, then waits for the
+next compositor refresh with `DwmFlush` when DWM composition is available
+(falling back cleanly to an `Instant` deadline ~16.7 ms if
 unavailable/failing). At idle the process blocks in `GetMessageW` with no
 timer, no overlay, and no DIB. If the cursor crosses to another monitor,
 changes effective DPI, or switches `HCURSOR` mid-pop, it re-snapshots and
-rebuilds at the new physical size (or aborts immediately on non-arrow
-cursors when `arrow_only_pop = true`).
+rebuilds at the new physical size (while `arrow_only_pop = true` keeps
+visible non-arrow cursors mapped to the live system arrow handle).
 
 ### Cursor image (100% cursor-agnostic)
 
@@ -268,12 +274,12 @@ cursor filter. It exercises the cursor capture → layered window →
 `%APPDATA%\CursorPop\config.toml` is generated on first run:
 
 ```toml
-config_version = 7
+config_version = 8
 enabled = true
-max_scale = 3.5
+max_scale = 4.0
 grow_ms = 150
-hold_ms = 600
-shrink_ms = 230
+hold_ms = 550
+shrink_ms = 240
 arrow_only_pop = true
 drop_shadow = false
 suppress_games = true
@@ -290,26 +296,23 @@ max_box_px = 6000.0
 Edit, save, then pick **Reload Config** from the tray menu. A malformed
 file is never overwritten: the app keeps running with its previous
 (in-memory) settings. Out-of-range or non-finite values are clamped
-(`grow_ms`: `40–1000`, `hold_ms`: `0–5000`, `shrink_ms`: `40–2000`;
-`max_box_px`: `0.0` disables the box cap, otherwise `8.0–20000.0`).
+(`max_scale`: `1.0–8.0`, `grow_ms`: `40–1000`, `hold_ms`: `0–5000`,
+`shrink_ms`: `40–2000`; `max_box_px`: `0.0` disables the box cap, otherwise
+`8.0–20000.0`).
 
-### Migration (v1 / v2 / v3 / v4 / v5 / v6 → v7)
+### Migration (v1–v7 → v8)
 
-* **v1** files have no `config_version` key (or `config_version = 1`). On
-  load, untouched v1 sensitivity defaults upgrade to v7 defaults and a
-  legacy default `hold_ms = 450` upgrades to `600` (custom values kept). A
-  migrated default v1 file is rewritten once as `config_version = 7`.
-* **v2 / v3 / v4 / v5 / v6** files are **never rewritten on load**. Missing
-  `grow_ms`/`shrink_ms`/`drop_shadow` default to `150`/`230`/`false` in
-  memory; untouched legacy `hold_ms` defaults (`450` in v1–v3, `100` in v4)
-  upgrade to `600` and untouched legacy `shrink_ms = 280` (v5–v6) upgrades to
-  `230`; an exact untouched v2–v5 (`750 / 600.0 / 3.0 / 4 / 1200.0`) or v6
-  (`750 / 450.0 / 2.0 / 3 / 1200.0`) `[sensitivity]` block upgrades in memory
-  to v7 (`900 / 450.0 / 2.0 / 3 / 6000.0`), while any custom user override is
-  preserved verbatim.
-* **v7** files keep every explicit value verbatim (including `shrink_ms = 280`,
-  `max_box_px = 1200.0`, or `max_box_px = 0.0` if deliberately chosen).
-  `render_toml` round-trips all fields.
+| Source version | Untouched defaults upgraded in memory | Rewritten on disk? |
+| --- | --- | --- |
+| **v1** (missing / `1`) | sensitivity → v7 (`900 / 450.0 / 2.0 / 3 / 6000.0`), `max_scale = 3.5` → `4.0`, `hold_ms = 450` → `550` | Yes, once as `config_version = 8` |
+| **v2–v3** | `max_scale = 3.5` → `4.0`, `hold_ms = 450` → `550`, untouched v2–v5 sensitivity → v7 | No |
+| **v4** | `max_scale = 3.5` → `4.0`, `hold_ms = 100` → `550`, untouched v2–v5 sensitivity → v7 | No |
+| **v5–v6** | `max_scale = 3.5` → `4.0`, `hold_ms = 600` → `550`, `shrink_ms = 280` → `240`, untouched v2–v5/v6 sensitivity → v7 | No |
+| **v7** | `max_scale = 3.5` → `4.0`, `hold_ms = 600` → `550`, `shrink_ms = 230` → `240` | No |
+| **v8** | All explicit values kept verbatim (including `3.5`, `600`, `230`, `280`, `140/100/120`, or `max_box_px = 0.0`) | No |
+
+Custom user overrides in any version are always preserved verbatim.
+`render_toml` round-trips all fields.
 
 ## Build & Test
 
@@ -324,53 +327,49 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
 
 ## Verification Status
 
-* `cargo test` — **96 passed, 0 failed, 0 ignored** (v7 config defaults,
-  single-pass v1→v7 migration, backward-compatible v2–v6 in-memory migration
-  of untouched default sensitivity, legacy `hold_ms`, and legacy `shrink_ms`
-  without rewriting files, custom override preservation, `max_box_px = 0.0`
-  disabled box cap, `grow_ms`/`hold_ms`/`shrink_ms` clamping, opt-in
-  `drop_shadow` round-trip, UTF-8 BOM + 64 KiB cap + corrupt binary/NUL
-  handling; snappy tight wrist wiggles AND wide 2,500–4,000-count high-DPI
-  shakes across 3 reversals, apex turnaround pauses and diagonals, single-drag
-  / slow-circle / vertical-sweep rejection, transient `arrow_only_pop`
-  soft-reset preservation, slow warm-up → fast burst, post-settle re-arm,
-  non-finite/out-of-order timestamp overflow safety, stopping-hand micro-jitter
-  rejection on `push_reinflate`; suppression state mapping, 500 ms TTL +
-  `foreground_hwnd` cache invalidation, Unicode case-folding, background
-  `ignore_apps` non-suppression, UIPI fail-closed fallback,
-  negative/multi-monitor/maximized-captioned checks; Apple-like `150 / 600 /
-  230 ms` `PopTimeline` curves, symmetric cubic ease-in-out shrink (`50%` at
-  `t = 0.5`, exact `1.0x` at `t = 1.0`, zero sticky tail), oscillating-shake-
-  only capped hold refresh, linear aiming non-extension, unconditional `Shrink
-  -> Done` across `40..=2000 ms`, raw-delta/jitter non-stall during `Shrink`,
-  repeated `reinflate()` → stop termination; clamped premultiplied Catmull-Rom
-  bicubic resampling + zero-bleed + buffer reuse, area-average downscale;
-  opt-in alpha-derived `drop_shadow` passthrough vs. padded composite;
-  subpixel hotspot invariance across scales/DPIs/negative coords/shadows;
-  cursor-agnostic color, 24bpp AND-mask, 1bpp monochrome AND+XOR, `.cur`
-  multi-frame selector, and empty/null `None` capture; strict `arrow_only_pop`
-  rejection and mid-pop transition abort/rebase; raw-input flag/header/queue/
-  re-entrancy; tray menu & embedded icon resource sync; debug-disabled no-op).
-* `cargo build --release` — succeeds in place with **0 errors, 0 warnings**;
-  `target\release\cursorpop.exe` is **597,504 bytes (583.5 KiB / 0.57 MB)**,
-  SHA-256
-  `1762B45E421343F1E09D42C93770AB5397BEF8CD0BBFA629A295B64F4372954C`,
+* `cargo test` — **105 passed, 0 failed, 0 ignored** (0 warnings; covers v8
+  defaults `150 / 550 / 240 ms` and `max_scale = 4.0`, single-pass v1→v8
+  migration, backward-compatible v2–v7 in-memory migration of untouched
+  `max_scale`, `hold_ms`, `shrink_ms`, and sensitivity defaults without
+  rewriting files, custom override and explicit v8 preservation, `max_box_px =
+  0.0`, clamping, opt-in `drop_shadow`, UTF-8 BOM + 64 KiB cap + corrupt
+  binary/NUL handling; tight wrist wiggles and wide 2,500–4,000-count high-DPI
+  shakes across 3 reversals, apex pauses and diagonals, `arm_reinflate_after`
+  stale-swing rejection and tightened `push_reinflate`; suppression TTL cache,
+  Unicode case-folding, UIPI fail-closed fallback, multi-monitor checks;
+  `150 / 550 / 240 ms` `PopTimeline` curves, normalized critically damped
+  `ω = 7.0` shrink with immediate departure and exact `1.0x` settle,
+  proportional hold ceiling, bounded reinflate, `Shrink -> Done` guarantee,
+  `is_valid_active_scale` and `Overlay::hide`; `message_age_ms` wrap safety
+  and modal tray menu cancellation; clamped premultiplied Catmull-Rom bicubic
+  + area downscale + opt-in drop shadow + subpixel hotspot invariance;
+  cursor-agnostic capture + `arrow_only_pop` live `IDC_ARROW` / `OCR_NORMAL`
+  substitution over `IDC_IBEAM`/`IDC_HAND`/non-arrow cursors, mid-pop
+  `Arrow -> Hand -> IBeam -> SizeWE -> custom -> Arrow` stability, hidden-cursor rejection; raw
+  input queue/header/flags; tray menu & icon resource sync; debug no-op).
+* `cargo build --release --target-dir %TEMP%\cursorpop-release-check` —
+  **0 errors, 0 warnings** (built isolated because live `cursorpop.exe`
+  PID `26292` kept `target\release\cursorpop.exe` locked and untouched);
+  `%TEMP%\cursorpop-release-check\release\cursorpop.exe` is **602,112 bytes
+  (588.0 KiB)**, SHA-256
+  `F6BF0EF85A27406E66CF319A7FFA2E2BBD1B628C8F51974A57FD2C87181A0A0A`,
   `RT_GROUP_ICON id=1` present (`118 B`, 8 entries).
 * Memory benchmark (`cargo test memory_footprint -- --nocapture`, debug
   harness with clamped bicubic + `drop_shadow = true`):
-  * before: `PrivateUsage = 1,638,400 B (1.56 MiB)`, `WorkingSetSize = 8,732,672 B (8.33 MiB)`
-  * after 1 warmup cycle: `PrivateUsage = 1,724,416 B (1.64 MiB)`, `WorkingSetSize = 9,678,848 B (9.23 MiB)`
-  * after 20 cycles: `PrivateUsage = 1,724,416 B (1.64 MiB)`, `WorkingSetSize = 9,678,848 B (9.23 MiB)`
+  * before: `PrivateUsage = 1,638,400 B (1.56 MiB)`, `WorkingSetSize = 8,749,056 B (8.34 MiB)`
+  * after 1 warmup cycle: `PrivateUsage = 1,732,608 B (1.65 MiB)`, `WorkingSetSize = 9,682,944 B (9.23 MiB)`
+  * after 20 cycles: `PrivateUsage = 1,732,608 B (1.65 MiB)`, `WorkingSetSize = 9,691,136 B (9.24 MiB)`
   * net post-warmup `PrivateUsage` growth: **0 B**.
 * `devkit.check()` and `devkit.audit()` results are recorded in the handoff
   for this change.
-* This pass did not launch `cursorpop.exe`.
+* Live `cursorpop.exe` (PID `26292`) was neither force-killed nor replaced.
 
-Not verified (rebuilt exe was deliberately not launched):
+Not verified (new build not launched):
 
-* Live visual feel of wide high-DPI shakes (`window_ms = 900`, `max_box_px =
-  6000.0`), the `230 ms` cubic ease-in-out shrink curve (zero abrupt drop or
-  sticky tail), multi-monitor/DPI rebase, and real-world game/app suppression.
+* Live desktop verification of `IDC_IBEAM` / `IDC_HAND` arrow substitution,
+  hotspot lock over text fields (including custom cursor themes like
+  `Moga-White-Free`), v8 `150 / 550 / 240 ms` + `4.0x` feel with `ω = 7.0`
+  shrink, multi-monitor/DPI rebase, and real-world game/app suppression.
 
 ## Accepted Windows Compositor / Overlay Limits
 
@@ -379,11 +378,11 @@ Not verified (rebuilt exe was deliberately not launched):
   cannot composite above it. Suppression already blocks pops during
   `QUNS_RUNNING_D3D_FULL_SCREEN` / `QUNS_PRESENTATION_MODE` and configured
   `ignore_apps`.
-* **App-owned custom arrow cursors:** With `arrow_only_pop = true`, only the
-  active system `IDC_ARROW` handle (including custom Windows cursor schemes)
-  is permitted. Applications that draw their own custom arrow via a private
-  `HCURSOR` are classified as `Other` (`custom_or_other`) and skipped; set
-  `arrow_only_pop = false` if you want those to pop.
+* **App-owned custom arrow cursors:** With `arrow_only_pop = true`, visible
+  non-arrow cursors (including private app cursors) substitute the live system
+  `IDC_ARROW` / `OCR_NORMAL` handle (rendering custom Windows cursor schemes
+  natively). Set `arrow_only_pop = false` if you want to enlarge the app's
+  private cursor bitmap instead.
 
 ## Known Edge Cases / Notes
 
@@ -396,11 +395,11 @@ Not verified (rebuilt exe was deliberately not launched):
   upscaling (or area-average downscaling). If a cursor is hidden
   (`CURSOR_SHOWING` clear), unreadable, or fully transparent, the pop is
   skipped cleanly with no hardcoded fallback shape.
-* **Arrow filter is standard-handle based.** `IDC_ARROW` (including the
-  active scheme's arrow) is the only allowed kind; an app that sets a
-  custom-drawn arrow that is not the system `IDC_ARROW` handle is classified
-  as `Other` and skipped while `arrow_only_pop = true`. Set
-  `arrow_only_pop = false` if that matters for a specific app.
+* **Arrow substitution uses the live system arrow.** With
+  `arrow_only_pop = true`, visible non-arrow handles (`IDC_IBEAM`, `IDC_HAND`,
+  etc.) resolve to the active system `IDC_ARROW` / `OCR_NORMAL` handle so
+  text carets and link hands never enlarge into an I-beam or hand. Set
+  `arrow_only_pop = false` to enlarge the active cursor bitmap directly.
 * **`DwmFlush` pacing depends on compositor state.** With DWM composition
   disabled, on some remote-desktop sessions, or if `DwmFlush` returns an
   error, the animator logs the fallback and paces with `Instant` deadlines

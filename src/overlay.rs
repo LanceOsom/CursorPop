@@ -44,9 +44,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     UpdateLayeredWindow, WindowFromPoint, CURSORINFO, CURSOR_SHOWING, CURSOR_SUPPRESSED, HCURSOR,
     HWND_TOPMOST, ICONINFO, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM,
     IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_UPARROW, IDC_WAIT,
-    IMAGE_CURSOR, LR_LOADFROMFILE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    IMAGE_CURSOR, LR_LOADFROMFILE, LR_SHARED, OCR_NORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::dlog;
@@ -112,9 +112,66 @@ impl CursorKind {
     }
 }
 
-/// Pure `arrow_only_pop` policy: when enabled, only a visible arrow cursor may pop.
-pub fn should_pop_cursor(arrow_only_pop: bool, kind: CursorKind) -> bool {
-    !arrow_only_pop || kind.is_arrow()
+/// Result of resolving which live `HCURSOR` handle to capture for a pop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorResolution {
+    /// Cursor is hidden, null, or suppressed (or system arrow unavailable).
+    Hidden,
+    /// Capture this live OS cursor handle (`substituted == true` when
+    /// `arrow_only_pop` replaced a visible non-arrow cursor with `IDC_ARROW`).
+    Use {
+        hcursor: HCURSOR,
+        substituted: bool,
+    },
+}
+
+/// Pure `arrow_only_pop` policy:
+/// * Hidden / null cursors always return [`CursorResolution::Hidden`].
+/// * When `arrow_only_pop = true` and a visible non-arrow cursor is active
+///   (e.g., `IDC_IBEAM`, `IDC_HAND`), substitute the live system normal arrow
+///   handle (`IDC_ARROW` / `OCR_NORMAL`) instead of rejecting or aborting.
+/// * When `arrow_only_pop = false`, keep the active visible `HCURSOR`.
+pub fn resolve_pop_cursor(
+    arrow_only_pop: bool,
+    kind: CursorKind,
+    live_hcursor: HCURSOR,
+    system_arrow: HCURSOR,
+) -> CursorResolution {
+    if kind == CursorKind::Unavailable || live_hcursor.is_null() {
+        return CursorResolution::Hidden;
+    }
+    if arrow_only_pop && !kind.is_arrow() {
+        if system_arrow.is_null() {
+            return CursorResolution::Hidden;
+        }
+        CursorResolution::Use {
+            hcursor: system_arrow,
+            substituted: true,
+        }
+    } else {
+        CursorResolution::Use {
+            hcursor: live_hcursor,
+            substituted: false,
+        }
+    }
+}
+
+/// Resolve the active system normal arrow cursor handle (`IDC_ARROW`, falling
+/// back to `LoadImageW(OCR_NORMAL, LR_SHARED)`). Shared system handle — never
+/// destroy.
+unsafe fn system_arrow_handle() -> HCURSOR {
+    let h = LoadCursorW(null_mut(), IDC_ARROW);
+    if !h.is_null() {
+        return h;
+    }
+    LoadImageW(
+        null_mut(),
+        OCR_NORMAL as usize as *const u16,
+        IMAGE_CURSOR,
+        0,
+        0,
+        LR_SHARED,
+    ) as HCURSOR
 }
 
 /// Pure handle classification against the current scheme's arrow, hand, and
@@ -148,6 +205,18 @@ pub struct CursorObservation {
     pub flags: u32,
     pub pos: (i32, i32),
     raw_hcursor: HCURSOR,
+    arrow_hcursor: HCURSOR,
+}
+
+impl CursorObservation {
+    pub fn resolve(&self, arrow_only_pop: bool) -> CursorResolution {
+        resolve_pop_cursor(
+            arrow_only_pop,
+            self.kind,
+            self.raw_hcursor,
+            self.arrow_hcursor,
+        )
+    }
 }
 
 #[inline]
@@ -202,6 +271,7 @@ pub fn observe_active_cursor() -> CursorObservation {
                 flags: 0,
                 pos: (0, 0),
                 raw_hcursor: null_mut(),
+                arrow_hcursor: null_mut(),
             };
         }
         if !is_cursor_visible(ci.hCursor, ci.flags) {
@@ -212,9 +282,10 @@ pub fn observe_active_cursor() -> CursorObservation {
                 flags: ci.flags,
                 pos: (ci.ptScreenPos.x, ci.ptScreenPos.y),
                 raw_hcursor: null_mut(),
+                arrow_hcursor: null_mut(),
             };
         }
-        let arrow = LoadCursorW(null_mut(), IDC_ARROW);
+        let arrow = system_arrow_handle();
         let hand = LoadCursorW(null_mut(), IDC_HAND);
         let ibeam = LoadCursorW(null_mut(), IDC_IBEAM);
         let kind = classify_cursor_handle(ci.hCursor, arrow, hand, ibeam);
@@ -226,11 +297,12 @@ pub fn observe_active_cursor() -> CursorObservation {
             flags: ci.flags,
             pos: (ci.ptScreenPos.x, ci.ptScreenPos.y),
             raw_hcursor: ci.hCursor,
+            arrow_hcursor: arrow,
         }
     }
 }
 
-/// Emit a single-line `--debug` log entry for a rejected cursor handle (zero alloc).
+/// Emit a single-line `--debug` log entry for a rejected (hidden/null) cursor handle (zero alloc).
 pub fn log_rejected_cursor(stage: &str, obs: &CursorObservation) {
     dlog!(
         "cursor: rejected at {stage} class={:?} reason={} hCursor=0x{:X} flags=0x{:X}",
@@ -238,6 +310,18 @@ pub fn log_rejected_cursor(stage: &str, obs: &CursorObservation) {
         obs.reason,
         obs.hcursor,
         obs.flags
+    );
+}
+
+/// Emit a single-line `--debug` log entry when substituting `IDC_ARROW` for a
+/// visible non-arrow cursor handle (zero alloc).
+pub fn log_substituted_cursor(stage: &str, obs: &CursorObservation, arrow: HCURSOR) {
+    dlog!(
+        "cursor: substituted IDC_ARROW=0x{:X} for {:?} ({}) hCursor=0x{:X} at {stage}",
+        arrow as usize,
+        obs.kind,
+        obs.reason,
+        obs.hcursor
     );
 }
 
@@ -1172,14 +1256,21 @@ fn evaluate_transition(
     arrow_only_pop: bool,
     live_kind: CursorKind,
     live_hcursor: usize,
+    system_arrow: usize,
     captured_hcursor: usize,
     mon_changed: bool,
     dpi_changed: bool,
 ) -> TransitionAction {
-    if !should_pop_cursor(arrow_only_pop, live_kind) {
+    let CursorResolution::Use { hcursor, .. } = resolve_pop_cursor(
+        arrow_only_pop,
+        live_kind,
+        live_hcursor as HCURSOR,
+        system_arrow as HCURSOR,
+    ) else {
         return TransitionAction::AbortFiltered;
-    }
-    if mon_changed || dpi_changed || (captured_hcursor != 0 && live_hcursor != captured_hcursor) {
+    };
+    let effective = hcursor as usize;
+    if mon_changed || dpi_changed || (captured_hcursor != 0 && effective != captured_hcursor) {
         return TransitionAction::Rebase;
     }
     TransitionAction::Keep
@@ -1221,13 +1312,16 @@ pub struct Animator {
     system_dpi: u32,
     arrow_only_pop: bool,
     captured_hcursor: HCURSOR,
+    last_observed_hcursor: HCURSOR,
     window_hwnd: HWND,
     track_live_cursor: bool,
 }
 
 impl Animator {
     /// Atomically validate the active cursor, capture its live theme bitmap
-    /// (never a hardcoded arrow), and spin up the overlay.
+    /// (never a hardcoded arrow — substituting the live system `IDC_ARROW` for
+    /// visible non-arrow cursors when `arrow_only_pop = true`), and spin up
+    /// the overlay.
     pub fn start(
         pop: PopConfig,
         arrow_only_pop: bool,
@@ -1243,18 +1337,26 @@ impl Animator {
             arrow_only_pop
         );
         let obs = observe_active_cursor();
-        if !should_pop_cursor(arrow_only_pop, obs.kind) {
-            log_rejected_cursor("start", &obs);
-            return Err(StartError::Filtered);
-        }
-        if obs.raw_hcursor.is_null() {
-            return Err(StartError::CaptureFailed);
-        }
+        let capture_hcursor = match obs.resolve(arrow_only_pop) {
+            CursorResolution::Hidden => {
+                log_rejected_cursor("start", &obs);
+                return Err(StartError::Filtered);
+            }
+            CursorResolution::Use {
+                hcursor,
+                substituted,
+            } => {
+                if substituted {
+                    log_substituted_cursor("start", &obs, hcursor);
+                }
+                hcursor
+            }
+        };
 
         let max_scale = if pop.max_scale.is_finite() {
             pop.max_scale.clamp(1.0, 8.0)
         } else {
-            3.5
+            4.0
         };
         let system_dpi = unsafe { GetDpiForSystem() };
         let (monitor, dpi, window_hwnd) = match cursor_pos() {
@@ -1270,7 +1372,7 @@ impl Animator {
         };
 
         let (source, cap_w, cap_h) = unsafe {
-            capture_source_for_handle(obs.raw_hcursor, max_scale, pop.drop_shadow, system_dpi, dpi)
+            capture_source_for_handle(capture_hcursor, max_scale, pop.drop_shadow, system_dpi, dpi)
         }
         .ok_or(StartError::CaptureFailed)?;
 
@@ -1304,7 +1406,7 @@ impl Animator {
             source.hotspot_y,
             pop.drop_shadow,
             monitor as usize,
-            obs.raw_hcursor as usize,
+            capture_hcursor as usize,
             window_hwnd as usize
         );
         Ok(Self {
@@ -1323,7 +1425,8 @@ impl Animator {
             dpi,
             system_dpi,
             arrow_only_pop,
-            captured_hcursor: obs.raw_hcursor,
+            captured_hcursor: capture_hcursor,
+            last_observed_hcursor: obs.raw_hcursor,
             window_hwnd,
             track_live_cursor: true,
         })
@@ -1488,6 +1591,22 @@ impl Animator {
 
     fn sync_live_cursor(&mut self, pt: POINT) -> bool {
         let obs = observe_active_cursor();
+        let effective_hcursor = match obs.resolve(self.arrow_only_pop) {
+            CursorResolution::Hidden => {
+                log_rejected_cursor("active_transition", &obs);
+                return false;
+            }
+            CursorResolution::Use {
+                hcursor,
+                substituted,
+            } => {
+                if substituted && obs.raw_hcursor != self.last_observed_hcursor {
+                    log_substituted_cursor("active_transition", &obs, hcursor);
+                }
+                self.last_observed_hcursor = obs.raw_hcursor;
+                hcursor
+            }
+        };
         let (hmon, dpi) = monitor_and_dpi_at(pt);
         let hwnd = unsafe { WindowFromPoint(pt) };
         let mon_changed = !hmon.is_null() && !self.monitor.is_null() && hmon != self.monitor;
@@ -1496,6 +1615,7 @@ impl Animator {
             self.arrow_only_pop,
             obs.kind,
             obs.raw_hcursor as usize,
+            obs.arrow_hcursor as usize,
             self.captured_hcursor as usize,
             mon_changed,
             dpi_changed,
@@ -1517,7 +1637,7 @@ impl Animator {
             }
             TransitionAction::Rebase => {
                 let new_dpi = if dpi != 0 { dpi } else { self.dpi };
-                let hcursor_changed = obs.raw_hcursor != self.captured_hcursor;
+                let hcursor_changed = effective_hcursor != self.captured_hcursor;
                 let hwnd_changed = hwnd != self.window_hwnd;
                 dlog!(
                     "anim: mid-animation rebase (mon_changed={mon_changed} dpi={}->{new_dpi} hcursor_changed={hcursor_changed} hwnd_changed={hwnd_changed})",
@@ -1525,7 +1645,7 @@ impl Animator {
                 );
                 let Some((new_source, cap_w, cap_h)) = (unsafe {
                     capture_source_for_handle(
-                        obs.raw_hcursor,
+                        effective_hcursor,
                         self.max_scale,
                         self.drop_shadow,
                         self.system_dpi,
@@ -1553,7 +1673,7 @@ impl Animator {
                 if dpi != 0 {
                     self.dpi = dpi;
                 }
-                self.captured_hcursor = obs.raw_hcursor;
+                self.captured_hcursor = effective_hcursor;
                 self.window_hwnd = hwnd;
                 self.source = new_source;
                 true
@@ -1849,9 +1969,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_hand_ibeam_wait_appstarting_resize_crosshair_custom_and_null_hidden() {
+    fn arrow_only_pop_substitutes_live_arrow_for_visible_non_arrows_and_rejects_hidden() {
         unsafe {
-            let arrow = LoadCursorW(null_mut(), IDC_ARROW);
+            let arrow = system_arrow_handle();
+            assert!(!arrow.is_null());
             let hand = LoadCursorW(null_mut(), IDC_HAND);
             let ibeam = LoadCursorW(null_mut(), IDC_IBEAM);
             let cases = [
@@ -1861,9 +1982,12 @@ mod tests {
                 (IDC_APPSTARTING, CursorKind::Other, "appstarting"),
                 (IDC_SIZEWE, CursorKind::Other, "resize"),
                 (IDC_SIZENS, CursorKind::Other, "resize"),
+                (IDC_SIZENWSE, CursorKind::Other, "resize"),
+                (IDC_SIZENESW, CursorKind::Other, "resize"),
                 (IDC_SIZEALL, CursorKind::Other, "resize"),
                 (IDC_CROSS, CursorKind::Other, "crosshair"),
                 (IDC_NO, CursorKind::Other, "no"),
+                (IDC_UPARROW, CursorKind::Other, "uparrow"),
                 (IDC_HELP, CursorKind::Other, "help"),
             ];
             for (idc, expected_kind, expected_reason) in cases {
@@ -1872,13 +1996,80 @@ mod tests {
                 let kind = classify_cursor_handle(h, arrow, hand, ibeam);
                 assert_eq!(kind, expected_kind);
                 assert_eq!(classify_non_arrow_reason(h, kind), expected_reason);
-                assert!(!should_pop_cursor(true, kind));
+                // arrow_only_pop=true substitutes the live system arrow.
+                assert_eq!(
+                    resolve_pop_cursor(true, kind, h, arrow),
+                    CursorResolution::Use {
+                        hcursor: arrow,
+                        substituted: true
+                    }
+                );
+                // arrow_only_pop=false keeps the live non-arrow handle.
+                assert_eq!(
+                    resolve_pop_cursor(false, kind, h, arrow),
+                    CursorResolution::Use {
+                        hcursor: h,
+                        substituted: false
+                    }
+                );
             }
             let custom = custom_cursor(4, 4, (0, 0), &[0xFFFF_0000; 16], &[false; 16]);
             let ck = classify_cursor_handle(custom.handle, arrow, hand, ibeam);
             assert_eq!(ck, CursorKind::Other);
             assert_eq!(classify_non_arrow_reason(custom.handle, ck), "custom_or_other");
-            assert!(!should_pop_cursor(true, ck));
+            assert_eq!(
+                resolve_pop_cursor(true, ck, custom.handle, arrow),
+                CursorResolution::Use {
+                    hcursor: arrow,
+                    substituted: true
+                }
+            );
+            assert_eq!(
+                resolve_pop_cursor(false, ck, custom.handle, arrow),
+                CursorResolution::Use {
+                    hcursor: custom.handle,
+                    substituted: false
+                }
+            );
+            // Synthetic unknown/custom app HCURSOR handle behaves identically.
+            let synthetic = 0xDEAD_BEEFusize as HCURSOR;
+            let sk = classify_cursor_handle(synthetic, arrow, hand, ibeam);
+            assert_eq!(sk, CursorKind::Other);
+            assert_eq!(
+                resolve_pop_cursor(true, sk, synthetic, arrow),
+                CursorResolution::Use {
+                    hcursor: arrow,
+                    substituted: true
+                }
+            );
+            assert_eq!(
+                resolve_pop_cursor(false, sk, synthetic, arrow),
+                CursorResolution::Use {
+                    hcursor: synthetic,
+                    substituted: false
+                }
+            );
+            // Visible arrow uses itself without substitution.
+            assert_eq!(
+                resolve_pop_cursor(true, CursorKind::Arrow, arrow, arrow),
+                CursorResolution::Use {
+                    hcursor: arrow,
+                    substituted: false
+                }
+            );
+            // Hidden / null / suppressed always reject cleanly.
+            assert_eq!(
+                resolve_pop_cursor(true, CursorKind::Unavailable, null_mut(), arrow),
+                CursorResolution::Hidden
+            );
+            assert_eq!(
+                resolve_pop_cursor(false, CursorKind::Unavailable, arrow, arrow),
+                CursorResolution::Hidden
+            );
+            assert_eq!(
+                resolve_pop_cursor(true, CursorKind::IBeam, ibeam, null_mut()),
+                CursorResolution::Hidden
+            );
             assert!(!is_cursor_visible(null_mut(), CURSOR_SHOWING));
             assert!(!is_cursor_visible(arrow, 0));
             assert!(!is_cursor_visible(arrow, CURSOR_SHOWING | CURSOR_SUPPRESSED));
@@ -1888,35 +2079,62 @@ mod tests {
 
     #[test]
     fn cursor_transitions_during_active_pop_abort_or_rebase_without_stale_reuse() {
+        // Staying on arrow -> Keep.
         assert_eq!(
-            evaluate_transition(true, CursorKind::Arrow, 0xA, 0xA, false, false),
+            evaluate_transition(true, CursorKind::Arrow, 0xA, 0xA, 0xA, false, false),
             TransitionAction::Keep
         );
-        for kind in [
-            CursorKind::Hand,
-            CursorKind::IBeam,
-            CursorKind::Other,
-            CursorKind::Unavailable,
-        ] {
-            assert_eq!(
-                evaluate_transition(true, kind, 0xB, 0xA, false, false),
-                TransitionAction::AbortFiltered
-            );
+        // Crossing Arrow -> Hand -> IBeam -> SizeWE -> synthetic custom -> Arrow
+        // with arrow_only_pop=true stays on the resolved system arrow bitmap with
+        // zero aborts, zero non-arrow swaps, and zero redundant GDI rebases.
+        unsafe {
+            let arrow = system_arrow_handle();
+            let hand = LoadCursorW(null_mut(), IDC_HAND);
+            let ibeam = LoadCursorW(null_mut(), IDC_IBEAM);
+            let sizewe = LoadCursorW(null_mut(), IDC_SIZEWE);
+            let synthetic = 0xDEAD_BEEFusize as HCURSOR;
+            for h in [arrow, hand, ibeam, sizewe, synthetic, arrow] {
+                let kind = classify_cursor_handle(h, arrow, hand, ibeam);
+                assert_eq!(
+                    evaluate_transition(
+                        true,
+                        kind,
+                        h as usize,
+                        arrow as usize,
+                        arrow as usize,
+                        false,
+                        false
+                    ),
+                    TransitionAction::Keep
+                );
+            }
         }
+        // Hidden/unavailable cursor always aborts regardless of arrow_only_pop.
         assert_eq!(
-            evaluate_transition(true, CursorKind::Arrow, 0xC, 0xA, false, false),
+            evaluate_transition(true, CursorKind::Unavailable, 0, 0xA, 0xA, false, false),
+            TransitionAction::AbortFiltered
+        );
+        assert_eq!(
+            evaluate_transition(false, CursorKind::Unavailable, 0, 0xA, 0xA, false, false),
+            TransitionAction::AbortFiltered
+        );
+        // Crossing monitor or DPI while over IBeam still rebases at the new DPI/monitor.
+        assert_eq!(
+            evaluate_transition(true, CursorKind::IBeam, 0xB, 0xA, 0xA, true, false),
             TransitionAction::Rebase
         );
         assert_eq!(
-            evaluate_transition(true, CursorKind::Arrow, 0xA, 0xA, true, false),
+            evaluate_transition(true, CursorKind::IBeam, 0xB, 0xA, 0xA, false, true),
             TransitionAction::Rebase
         );
+        // Changing arrow handle rebases to the new arrow handle.
         assert_eq!(
-            evaluate_transition(true, CursorKind::Arrow, 0xA, 0xA, false, true),
+            evaluate_transition(true, CursorKind::Arrow, 0xC, 0xC, 0xA, false, false),
             TransitionAction::Rebase
         );
+        // With arrow_only_pop=false, crossing to Hand rebases to Hand.
         assert_eq!(
-            evaluate_transition(false, CursorKind::Hand, 0xB, 0xA, false, false),
+            evaluate_transition(false, CursorKind::Hand, 0xB, 0xA, 0xA, false, false),
             TransitionAction::Rebase
         );
     }

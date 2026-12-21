@@ -221,6 +221,7 @@ impl ShakeDetector {
     /// retains only the trailing partial swing(s) so moving back onto an arrow
     /// finishes the shake snappily without spamming logs while staying on a
     /// non-arrow cursor.
+    #[cfg(test)]
     pub fn soft_reset_transient_filter(&mut self) {
         self.last_trigger_ms = None;
         let keep_segs = self.params.min_reversals.saturating_sub(1).max(1);

@@ -324,11 +324,24 @@ fn run() {
                                 if a.can_reinflate() {
                                     if detector.push_reinflate(d.dx as f32, d.dy as f32, d.t_ms) {
                                         let obs = overlay::observe_active_cursor();
-                                        if !overlay::should_pop_cursor(cfg.arrow_only_pop, obs.kind)
-                                        {
-                                            overlay::log_rejected_cursor("reinflate", &obs);
-                                            detector.reset_all();
-                                            return;
+                                        match obs.resolve(cfg.arrow_only_pop) {
+                                            overlay::CursorResolution::Hidden => {
+                                                overlay::log_rejected_cursor("reinflate", &obs);
+                                                detector.reset_all();
+                                                return;
+                                            }
+                                            overlay::CursorResolution::Use {
+                                                hcursor,
+                                                substituted,
+                                            } => {
+                                                if substituted {
+                                                    overlay::log_substituted_cursor(
+                                                        "reinflate",
+                                                        &obs,
+                                                        hcursor,
+                                                    );
+                                                }
+                                            }
                                         }
                                         let report = suppressor.check(
                                             now,
@@ -594,14 +607,17 @@ fn handle_shake_trigger(
         return;
     }
 
-    // Fast pre-check before running OS suppression probes: reject non-arrow
+    // Fast pre-check before running OS suppression probes: reject hidden/null
     // cursors immediately without touching Toolhelp or creating an overlay.
-    // Soft-reset keeps trailing swings so grazing a link mid-shake doesn't
-    // erase the whole gesture while remaining log-spam-free.
+    // Visible non-arrow cursors (e.g., IDC_IBEAM / IDC_HAND) resolve to the
+    // live system arrow when `arrow_only_pop = true` and trigger on first try.
     let obs = overlay::observe_active_cursor();
-    if !overlay::should_pop_cursor(cfg.arrow_only_pop, obs.kind) {
+    if matches!(
+        obs.resolve(cfg.arrow_only_pop),
+        overlay::CursorResolution::Hidden
+    ) {
         overlay::log_rejected_cursor("trigger", &obs);
-        detector.soft_reset_transient_filter();
+        detector.reset_all();
         return;
     }
 
@@ -627,7 +643,7 @@ fn handle_shake_trigger(
             );
         }
         Err(overlay::StartError::Filtered) => {
-            detector.soft_reset_transient_filter();
+            detector.reset_all();
         }
         Err(overlay::StartError::CaptureFailed) => {
             dlog!("anim: live cursor capture failed/empty - skipping pop");
