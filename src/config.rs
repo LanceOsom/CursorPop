@@ -52,12 +52,16 @@ pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 ///   critically damped settle). Untouched v7–v11 `shrink_ms = 240` upgrades in
 ///   memory to `180` without rewriting files; custom overrides and explicit
 ///   v12 choices are preserved verbatim.
-pub const CONFIG_VERSION: u32 = 12;
+/// * v13: faster return (`hold_ms = 220`, `shrink_ms = 140`) and tighter
+///   `window_ms = 500` for strict back-and-forth wiggles. Untouched legacy
+///   defaults (`hold_ms = 550`, `shrink_ms = 240/180`, `window_ms = 900`)
+///   upgrade in memory without rewriting files; custom overrides preserved.
+pub const CONFIG_VERSION: u32 = 13;
 
 pub const DEFAULT_MAX_SCALE: f32 = 3.5;
 pub const DEFAULT_GROW_MS: u32 = 150;
-pub const DEFAULT_HOLD_MS: u32 = 550;
-pub const DEFAULT_SHRINK_MS: u32 = 180;
+pub const DEFAULT_HOLD_MS: u32 = 220;
+pub const DEFAULT_SHRINK_MS: u32 = 140;
 pub const DEFAULT_ARROW_ONLY_POP: bool = true;
 pub const DEFAULT_HIDE_CURSOR_DURING_POP: bool = true;
 pub const DEFAULT_DROP_SHADOW: bool = false;
@@ -69,9 +73,11 @@ const LEGACY_V8_MAX_SCALE: f32 = 4.0;
 const LEGACY_V1_V3_HOLD_MS: u32 = 450;
 const LEGACY_V4_HOLD_MS: u32 = 100;
 const LEGACY_V5_V7_HOLD_MS: u32 = 600;
+const LEGACY_V8_V12_HOLD_MS: u32 = 550;
 const LEGACY_V5_V6_SHRINK_MS: u32 = 280;
 const LEGACY_V7_SHRINK_MS: u32 = 230;
 const LEGACY_V7_V11_SHRINK_MS: u32 = 240;
+const LEGACY_V12_SHRINK_MS: u32 = 180;
 
 /// v1 sensitivity defaults, kept only so old config files can be migrated.
 const V1_WINDOW_MS: u32 = 350;
@@ -98,6 +104,9 @@ const V6_MAX_BOX_PX: f32 = 1200.0;
 const V7_V10_MIN_VELOCITY: f32 = 450.0;
 const V7_V10_MIN_STEP_PX: f32 = 2.0;
 
+/// Legacy v7-v12 window default tightened in v13.
+const V7_V12_WINDOW_MS: u32 = 900;
+
 fn missing_version() -> Option<u32> {
     None
 }
@@ -118,9 +127,9 @@ pub struct Config {
     /// Grow animation duration (ms). Default: 150 ms (cubic ease-out).
     pub grow_ms: u32,
     /// How long the enlarged cursor holds at `max_scale` after shake energy
-    /// subsides before shrinking back (ms). Default: 550 ms.
+    /// subsides before shrinking back (ms). Default: 220 ms.
     pub hold_ms: u32,
-    /// Shrink animation duration (ms). Default: 180 ms (normalized critically damped `omega = 4.5`).
+    /// Shrink animation duration (ms). Default: 140 ms (normalized critically damped `omega = 4.5`).
     pub shrink_ms: u32,
     /// Keep the pop strictly on the user's active system normal arrow cursor.
     /// When `true`, shaking over or crossing visible non-arrow cursors
@@ -174,7 +183,7 @@ impl Default for Config {
 pub struct Sensitivity {
     /// Sliding window in which the reversals must happen (ms).
     ///
-    /// 900 ms fits both tight wrist wiggles and wide, sweeping high-DPI shakes.
+    /// 500 ms keeps separate swipes from chaining into a false wiggle.
     pub window_ms: u32,
     /// Minimum mean horizontal-dominant speed of a swing in raw mouse counts/sec.
     ///
@@ -197,7 +206,7 @@ pub struct Sensitivity {
 impl Default for Sensitivity {
     fn default() -> Self {
         Self {
-            window_ms: 900,
+            window_ms: 500,
             min_velocity: 550.0,
             min_step_px: 3.0,
             min_reversals: 3,
@@ -325,16 +334,22 @@ fn parse_inner(text: &str) -> Result<(Config, bool), toml::de::Error> {
         cfg.sensitivity = Sensitivity::default();
     } else if file_version == 6 && is_untouched_v6_sensitivity(&cfg.sensitivity) {
         cfg.sensitivity = Sensitivity::default();
-    } else if (7..=10).contains(&file_version) {
-        if cfg.sensitivity.min_velocity == V7_V10_MIN_VELOCITY {
-            cfg.sensitivity.min_velocity = Sensitivity::default().min_velocity;
+    } else if (7..=12).contains(&file_version) {
+        let d = Sensitivity::default();
+        if cfg.sensitivity.window_ms == V7_V12_WINDOW_MS {
+            cfg.sensitivity.window_ms = d.window_ms;
         }
-        if cfg.sensitivity.min_step_px == V7_V10_MIN_STEP_PX {
-            cfg.sensitivity.min_step_px = Sensitivity::default().min_step_px;
+        if file_version <= 10 {
+            if cfg.sensitivity.min_velocity == V7_V10_MIN_VELOCITY {
+                cfg.sensitivity.min_velocity = d.min_velocity;
+            }
+            if cfg.sensitivity.min_step_px == V7_V10_MIN_STEP_PX {
+                cfg.sensitivity.min_step_px = d.min_step_px;
+            }
         }
     }
     // Upgrade only exact untouched legacy defaults in memory so custom user
-    // overrides and explicit v9+ choices are never clobbered.
+    // overrides and explicit v13+ choices are never clobbered.
     if file_version == 8 && cfg.max_scale == LEGACY_V8_MAX_SCALE {
         cfg.max_scale = DEFAULT_MAX_SCALE;
     }
@@ -344,12 +359,16 @@ fn parse_inner(text: &str) -> Result<(Config, bool), toml::de::Error> {
         cfg.hold_ms = DEFAULT_HOLD_MS;
     } else if (5..8).contains(&file_version) && cfg.hold_ms == LEGACY_V5_V7_HOLD_MS {
         cfg.hold_ms = DEFAULT_HOLD_MS;
+    } else if (8..=12).contains(&file_version) && cfg.hold_ms == LEGACY_V8_V12_HOLD_MS {
+        cfg.hold_ms = DEFAULT_HOLD_MS;
     }
     if (5..7).contains(&file_version) && cfg.shrink_ms == LEGACY_V5_V6_SHRINK_MS {
         cfg.shrink_ms = DEFAULT_SHRINK_MS;
     } else if file_version == 7 && cfg.shrink_ms == LEGACY_V7_SHRINK_MS {
         cfg.shrink_ms = DEFAULT_SHRINK_MS;
     } else if (7..=11).contains(&file_version) && cfg.shrink_ms == LEGACY_V7_V11_SHRINK_MS {
+        cfg.shrink_ms = DEFAULT_SHRINK_MS;
+    } else if file_version == 12 && cfg.shrink_ms == LEGACY_V12_SHRINK_MS {
         cfg.shrink_ms = DEFAULT_SHRINK_MS;
     }
     // Missing `arrow_only_pop` in v1/v2 files resolves to its default `true`
@@ -425,8 +444,8 @@ pub fn render_toml(cfg: &Config) -> String {
     s.push_str("# Edit, save, then choose \"Reload Config\" from the tray menu.\n\n");
 
     s.push_str("# Config schema version. Files without this key hold v1 thresholds;\n");
-    s.push_str("# legacy defaults are upgraded on load, then written as v12 with\n");
-    s.push_str("# 150/550/180 ms timings, 3.5x scale, hide_cursor_during_pop, and opt-in drop_shadow.\n");
+    s.push_str("# legacy defaults are upgraded on load, then written as v13 with\n");
+    s.push_str("# 150/220/140 ms timings, 3.5x scale, hide_cursor_during_pop, and opt-in drop_shadow.\n");
     let _ = writeln!(s, "config_version = {}", CONFIG_VERSION);
     s.push('\n');
     let _ = writeln!(s, "# Master switch (the tray menu can also pause/resume).");
@@ -436,7 +455,7 @@ pub fn render_toml(cfg: &Config) -> String {
     let _ = writeln!(s, "max_scale = {}", fmt_f32(cfg.max_scale));
     s.push('\n');
     s.push_str("# Animation timings (ms): grow (40-1000), velocity-aware hold (0-5000),\n");
-    s.push_str("# shrink (40-2000). Defaults: 150 / 550 / 180.\n");
+    s.push_str("# shrink (40-2000). Defaults: 150 / 220 / 140.\n");
     let _ = writeln!(s, "grow_ms = {}", cfg.grow_ms);
     let _ = writeln!(s, "hold_ms = {}", cfg.hold_ms);
     let _ = writeln!(s, "shrink_ms = {}", cfg.shrink_ms);
@@ -471,7 +490,7 @@ pub fn render_toml(cfg: &Config) -> String {
     s.push_str("# Shake detector. All motion must fit inside `window_ms`.\n");
     s.push_str("# Speeds/distances are in raw mouse counts (DPI-dependent).\n");
     s.push_str("[sensitivity]\n");
-    s.push_str("# Sliding time window for the shake (ms). 900 fits tight and wide shakes.\n");
+    s.push_str("# Sliding time window for the shake (ms). 500 enforces tight wiggles.\n");
     let _ = writeln!(s, "window_ms = {}", cfg.sensitivity.window_ms);
     s.push_str("# Minimum mean horizontal speed (raw counts/sec) per swing.\n");
     let _ = writeln!(

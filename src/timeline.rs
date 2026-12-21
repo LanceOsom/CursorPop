@@ -20,9 +20,9 @@
 /// Default cubic ease-out grow duration (ms).
 pub const DEFAULT_GROW_MS: f32 = 150.0;
 /// Default velocity-aware hold duration (ms) once shake energy subsides.
-pub const DEFAULT_HOLD_MS: f32 = 550.0;
+pub const DEFAULT_HOLD_MS: f32 = 220.0;
 /// Default normalized critically damped shrink duration (ms).
-pub const DEFAULT_SHRINK_MS: f32 = 180.0;
+pub const DEFAULT_SHRINK_MS: f32 = 140.0;
 /// Default minimum pop scale for gentle shakes near `min_velocity`.
 pub const DEFAULT_MIN_POP_SCALE: f32 = 1.45;
 /// Default shake velocity (counts/sec) that reaches full `max_scale`.
@@ -48,6 +48,10 @@ const HOLD_MIN_STEP_COUNTS: f32 = 2.0;
 const HOLD_MIN_REVERSALS: u8 = 2;
 /// Minimum accumulated horizontal travel (counts) inside a hold window.
 const HOLD_MIN_WINDOW_DIST: f32 = 24.0;
+/// Minimum opposing travel (counts) required for each counted reversal leg.
+const HOLD_MIN_LEG_COUNTS: f32 = 12.0;
+/// Back-and-forth path ratio floor: `total_path >= 2.2 * net_disp`.
+const HOLD_MIN_WIGGLE_PATH_RATIO: f32 = 2.2;
 /// Extra velocity margin required for raw deltas to refresh `Hold`.
 const HOLD_REFRESH_VEL_MULT: f32 = 1.25;
 
@@ -222,7 +226,12 @@ pub struct PopTimeline {
     reinflate_count: u8,
     energy_window_start_ms: Option<u64>,
     energy_dist: f32,
-    energy_last_dir: i8,
+    energy_net_x: f32,
+    energy_net_y: f32,
+    energy_total_path: f32,
+    energy_cur_dir: i8,
+    energy_confirmed_dir: i8,
+    energy_leg_dist: f32,
     energy_reversals: u8,
 }
 
@@ -309,7 +318,12 @@ impl PopTimeline {
             reinflate_count: 0,
             energy_window_start_ms: None,
             energy_dist: 0.0,
-            energy_last_dir: 0,
+            energy_net_x: 0.0,
+            energy_net_y: 0.0,
+            energy_total_path: 0.0,
+            energy_cur_dir: 0,
+            energy_confirmed_dir: 0,
+            energy_leg_dist: 0.0,
             energy_reversals: 0,
         }
     }
@@ -414,7 +428,12 @@ impl PopTimeline {
     fn reset_hold_energy(&mut self) {
         self.energy_window_start_ms = None;
         self.energy_dist = 0.0;
-        self.energy_last_dir = 0;
+        self.energy_net_x = 0.0;
+        self.energy_net_y = 0.0;
+        self.energy_total_path = 0.0;
+        self.energy_cur_dir = 0;
+        self.energy_confirmed_dir = 0;
+        self.energy_leg_dist = 0.0;
         self.energy_reversals = 0;
     }
 
@@ -638,23 +657,35 @@ impl PopTimeline {
         let start = match self.energy_window_start_ms {
             Some(s) if t_ms >= s && t_ms.saturating_sub(s) <= HOLD_ENERGY_MAX_SPAN_MS => s,
             _ => {
+                self.reset_hold_energy();
                 self.energy_window_start_ms = Some(t_ms);
-                self.energy_dist = 0.0;
-                self.energy_last_dir = 0;
-                self.energy_reversals = 0;
                 t_ms
             }
         };
         let dir = if dx > 0.0 { 1i8 } else { -1i8 };
-        if self.energy_last_dir != 0 && self.energy_last_dir != dir {
-            self.energy_reversals = self.energy_reversals.saturating_add(1);
+        if self.energy_cur_dir == dir {
+            self.energy_leg_dist += step;
+        } else {
+            self.energy_cur_dir = dir;
+            self.energy_leg_dist = step;
         }
-        self.energy_last_dir = dir;
+        if self.energy_leg_dist >= HOLD_MIN_LEG_COUNTS && self.energy_cur_dir != self.energy_confirmed_dir {
+            if self.energy_confirmed_dir != 0 {
+                self.energy_reversals = self.energy_reversals.saturating_add(1);
+            }
+            self.energy_confirmed_dir = self.energy_cur_dir;
+        }
         self.energy_dist += step;
+        self.energy_net_x += dx;
+        self.energy_net_y += dy;
+        self.energy_total_path += dx.hypot(dy);
 
         let win_ms = t_ms.saturating_sub(start);
         if win_ms >= HOLD_ENERGY_WINDOW_MS {
-            if self.energy_reversals >= HOLD_MIN_REVERSALS
+            let net_disp = self.energy_net_x.hypot(self.energy_net_y);
+            let is_wiggle = self.energy_total_path >= HOLD_MIN_WIGGLE_PATH_RATIO * net_disp;
+            if is_wiggle
+                && self.energy_reversals >= HOLD_MIN_REVERSALS
                 && self.energy_dist >= HOLD_MIN_WINDOW_DIST
             {
                 let speed = self.energy_dist * 1000.0 / win_ms as f32;
@@ -674,9 +705,8 @@ impl PopTimeline {
                     }
                 }
             }
+            self.reset_hold_energy();
             self.energy_window_start_ms = Some(t_ms);
-            self.energy_dist = 0.0;
-            self.energy_reversals = 0;
         }
         out
     }

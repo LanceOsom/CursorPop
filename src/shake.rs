@@ -29,6 +29,12 @@ use std::collections::VecDeque;
 pub const BUCKET_MS: u64 = 10;
 /// Hard cap on buffered buckets (safety against odd timestamps).
 const MAX_BUCKETS: usize = 256;
+/// Minimum opposing travel (raw counts) required for each counted reversal leg
+/// so tiny sensor/wrist jitter during a fast straight swipe cannot qualify.
+const MIN_REVERSAL_LEG_COUNTS: f32 = 12.0;
+/// Back-and-forth path ratio floor: `total_path >= 2.2 * net_disp`
+/// (`net_disp / total_path <= 0.45`). Rejects fast one-direction flicks.
+const MIN_WIGGLE_PATH_RATIO: f32 = 2.2;
 
 /// Measured velocity attached to a completed shake trigger.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,6 +62,8 @@ pub enum PushOutcome {
     },
     /// Enough fast swings, but the path is too wide/tall to be "in place".
     TooWide { box_w: f32, box_h: f32, max_box: f32 },
+    /// Path progressed too far in one direction (failed `total_path >= 2.2 * net_disp`).
+    NotWiggle { net_disp: f32, total_path: f32 },
     /// A shake completed on this delta.
     Triggered(ShakeTrigger),
 }
@@ -76,6 +84,7 @@ impl PushOutcome {
             PushOutcome::Cooldown { .. } => "cooldown",
             PushOutcome::NotEnoughSwings { .. } => "not_enough_swings",
             PushOutcome::TooWide { .. } => "too_wide",
+            PushOutcome::NotWiggle { .. } => "not_wiggle",
             PushOutcome::Triggered(_) => "triggered",
         }
     }
@@ -220,7 +229,7 @@ impl ShakeDetector {
             t_ms,
             self.params.min_reversals,
             self.params.min_velocity,
-            0.0,
+            MIN_REVERSAL_LEG_COUNTS,
             true,
             false,
         )
@@ -442,8 +451,9 @@ impl ShakeDetector {
             run_segments += 1;
         }
 
-        // Bounding box of the actual path across the trailing run.
+        // Bounding box and back-and-forth path ratio across the trailing run.
         let (mut box_w, mut box_h) = (0.0f32, 0.0f32);
+        let (mut net_disp, mut total_path) = (0.0f32, 0.0f32);
         if run_segments > 0 {
             let first_idx = self.segs[run_start].first;
             let mut x = 0.0f32;
@@ -452,6 +462,7 @@ impl ShakeDetector {
             for b in self.buckets.iter().skip(first_idx) {
                 x += b.dx;
                 y += b.dy;
+                total_path += b.dx.hypot(b.dy);
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
                 min_y = min_y.min(y);
@@ -459,6 +470,7 @@ impl ShakeDetector {
             }
             box_w = max_x - min_x;
             box_h = max_y - min_y;
+            net_disp = x.hypot(y);
         }
 
         if run_segments < min_segments {
@@ -476,6 +488,12 @@ impl ShakeDetector {
                 box_w,
                 box_h,
                 max_box: self.params.max_box_px,
+            };
+        }
+        if total_path < MIN_WIGGLE_PATH_RATIO * net_disp {
+            return PushOutcome::NotWiggle {
+                net_disp,
+                total_path,
             };
         }
 
