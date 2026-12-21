@@ -531,6 +531,7 @@ fn run() {
                 // High-resolution elapsed time (`Instant` / QPC) drives the
                 // spring; no WM_TIMER quantization.
                 let prev_phase = a.phase_kind();
+                let prev_can_reinflate = a.can_reinflate();
                 let finished = !a.step();
                 if finished {
                     // Dropping the animator destroys the layered window,
@@ -550,9 +551,11 @@ fn run() {
                     );
                 } else {
                     let next_phase = a.phase_kind();
+                    let next_can_reinflate = a.can_reinflate();
                     if prev_phase != next_phase {
                         match next_phase {
                             timeline::PhaseKind::Shrink => {
+                                raw_input::clear();
                                 detector.arm_reinflate_after(GetTickCount64());
                             }
                             timeline::PhaseKind::Hold
@@ -561,6 +564,11 @@ fn run() {
                                 detector.reset();
                             }
                         }
+                    } else if should_rearm_reinflate_window(prev_can_reinflate, next_can_reinflate)
+                    {
+                        // Flush deltas queued during early Shrink (0..20%) so
+                        // only fresh motion after reinflate opens can bounce back.
+                        detector.arm_reinflate_after(GetTickCount64());
                     }
                     // Wait for the next frame slot: DwmFlush when composition
                     // is available, otherwise an Instant deadline (~16.7 ms).
@@ -779,6 +787,12 @@ fn is_modal_tray_menu_trigger(
         && matches!((lparam & 0xFFFF) as u32, WM_RBUTTONUP | WM_CONTEXTMENU)
 }
 
+/// True only on the rising edge when mid-shrink reinflation becomes eligible,
+/// so early-shrink deltas cannot trigger an immediate bounce.
+fn should_rearm_reinflate_window(prev_can_reinflate: bool, next_can_reinflate: bool) -> bool {
+    !prev_can_reinflate && next_can_reinflate
+}
+
 /// UTF-16, NUL-terminated.
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -787,6 +801,14 @@ fn wide(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rearm_reinflate_window_triggers_only_on_false_to_true_edge() {
+        assert!(!should_rearm_reinflate_window(false, false));
+        assert!(should_rearm_reinflate_window(false, true));
+        assert!(!should_rearm_reinflate_window(true, true));
+        assert!(!should_rearm_reinflate_window(true, false));
+    }
 
     #[test]
     fn message_age_handles_normal_lag_zero_and_ahead_of_clock_wrap() {

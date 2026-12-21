@@ -30,7 +30,7 @@ smoothly enlarges the mouse cursor when you shake it in place — the macOS
 | Module | Responsibility |
 | --- | --- |
 | `src/main.rs` | Single-threaded message loop (bounded `PeekMessageW` drain while animating, modal-tray cancel, wrap-safe message age), `--debug` parsing, single-instance mutex, DPI awareness, `arrow_only_pop` live-arrow resolution, Test Pop / menu handling, fatal startup dialogs, teardown order |
-| `src/config.rs` | Load / auto-generate `%APPDATA%\CursorPop\config.toml`, `config_version` v8 + backward-compatible v1–v7 migrations (`max_scale`, `hold_ms`, `shrink_ms`, untouched legacy sensitivity defaults, `arrow_only_pop`, `drop_shadow`), clamping, commented template |
+| `src/config.rs` | Load / auto-generate `%APPDATA%\CursorPop\config.toml`, `config_version` v9 + backward-compatible v1–v8 migrations (`max_scale`, `hold_ms`, `shrink_ms`, untouched legacy sensitivity defaults, `arrow_only_pop`, `drop_shadow`), clamping, commented template |
 | `src/raw_input.rs` | Hidden `HWND_MESSAGE` window + `RIDEV_INPUTSINK` registration, explicit relative-flag check, `RAWMOUSE` delta parsing into a bounded queue, error/delta debug logging |
 | `src/shake.rs` | Pure, unit-tested in-place shake detector (ring buffer of 10 ms buckets, 900 ms window, 6000-count box cap / `0.0` disabled, strict direction alternation, apex-pause compensation, diagonal-safe speed, timestamp-gated `arm_reinflate_after` & tightened `push_reinflate`) |
 | `src/suppress.rs` | `SHQueryUserNotificationState` (D3D fullscreen + presentation mode), read-only Game Mode registry detection + fullscreen foreground check, foreground/running process matching against `ignore_apps`, fail-closed on query errors, short-TTL cached `Suppressor` report for `--debug` |
@@ -156,14 +156,16 @@ is active.
 
 ### Animation
 
-Apple-like shake-to-locate timing (`config.toml` v8 defaults, customizable):
+Apple-like shake-to-locate timing (`config.toml` v9 defaults, customizable):
 
 * **Grow (`grow_ms`, default `150 ms`):** snappy cubic ease-out pop (fast
-  initial expansion with a soft cushion into `max_scale`, default `4.0`).
+  initial expansion with a soft cushion into `max_scale`, default `3.5`).
 * **Velocity-Aware Hold (`hold_ms`, default `550 ms`):** stays at peak size
   and refreshes only while continued **oscillating** shake energy is detected
-  (normal linear pointer aiming does not extend `Hold`). The hold ceiling
-  scales proportionally with `hold_ms`: `(hold_ms * 3.0).min(1500.0).max(hold_ms)`.
+  (`>= 2` reversals, `>= 24` counts, `>= 1.25x` velocity inside a real window —
+  single post-shake aiming corrections and linear pointer moves do not extend
+  `Hold`). The hold ceiling scales proportionally with `hold_ms`:
+  `(hold_ms * 2.0).min(1100.0).max(hold_ms)`.
 * **Shrink (`shrink_ms`, default `240 ms`):** normalized critically damped
   settle (`ζ = 1.0`, `ω = 7.0`, `(f(t) - f(1)) / (1 - f(1))` where
   `f(t) = (1 + ωt)e^(-ωt)`) that departs immediately on frame 1 (`>= 25%` drop
@@ -175,12 +177,13 @@ Apple-like shake-to-locate timing (`config.toml` v8 defaults, customizable):
   `Shrink`.
 * **Bounded Mid-Shrink Re-Inflation:** deliberate high-velocity alternating
   follow-up shakes during `Shrink` (2-reversal / 3-swing burst via
-  `push_reinflate` at `1.35x` velocity and `>= 14 px` per swing, gated by
-  `arm_reinflate_after(since_ms)` so stale pre-shrink deltas are ignored)
-  re-enter `Grow` from the **current instantaneous scale** with proportional
-  remaining duration. Requires `>= 20%` of `shrink_ms` elapsed, remaining
-  scale fraction `<= 0.90`, max `3` reinflations per pop, and stays inside
-  `max_pop_total_ms`.
+  `push_reinflate` at `1.5x` velocity and `>= 16 px` per swing, gated by
+  `raw_input::clear()` + `arm_reinflate_after(since_ms)` on `Shrink` entry AND
+  again on the rising edge when `can_reinflate()` flips `false -> true` so
+  early-shrink deltas can never bounce back) re-enter `Grow` from the
+  **current instantaneous scale** with proportional remaining duration.
+  Requires `>= 20%` of `shrink_ms` elapsed, remaining scale fraction `<= 0.90`,
+  max `3` reinflations per pop, and stays inside `max_pop_total_ms`.
 
 Frames are driven by high-resolution `Instant` (`QueryPerformanceCounter`)
 elapsed time, never `WM_TIMER`. While a pop is active the loop polls input
@@ -188,10 +191,11 @@ without blocking (up to `64` messages per frame, breaking immediately if
 `animator` clears mid-drain and cancelling the overlay before modal tray
 menus), renders one frame directly into the DIB, samples the freshest
 `GetCursorPos()` immediately before `UpdateLayeredWindow`, then waits for the
-next compositor refresh with `DwmFlush` when DWM composition is available
-(falling back cleanly to an `Instant` deadline ~16.7 ms if
-unavailable/failing). At idle the process blocks in `GetMessageW` with no
-timer, no overlay, and no DIB. If the cursor crosses to another monitor,
+next compositor refresh with `DwmFlush` when DWM composition is available (with
+a `4 ms` / `250 Hz` spin guard if `DwmFlush` returns non-blockingly in `< 2 ms`,
+plus `--debug` logging for `> 100 ms` flushes; falls back cleanly to an
+`Instant` deadline ~16.7 ms if unavailable/failing). At idle the process blocks
+in `GetMessageW` with no timer, no overlay, and no DIB. If the cursor crosses to another monitor,
 changes effective DPI, or switches `HCURSOR` mid-pop, it re-snapshots and
 rebuilds at the new physical size (while `arrow_only_pop = true` keeps
 visible non-arrow cursors mapped to the live system arrow handle).
@@ -274,9 +278,9 @@ cursor filter. It exercises the cursor capture → layered window →
 `%APPDATA%\CursorPop\config.toml` is generated on first run:
 
 ```toml
-config_version = 8
+config_version = 9
 enabled = true
-max_scale = 4.0
+max_scale = 3.5
 grow_ms = 150
 hold_ms = 550
 shrink_ms = 240
@@ -300,16 +304,17 @@ file is never overwritten: the app keeps running with its previous
 `shrink_ms`: `40–2000`; `max_box_px`: `0.0` disables the box cap, otherwise
 `8.0–20000.0`).
 
-### Migration (v1–v7 → v8)
+### Migration (v1–v8 → v9)
 
 | Source version | Untouched defaults upgraded in memory | Rewritten on disk? |
 | --- | --- | --- |
-| **v1** (missing / `1`) | sensitivity → v7 (`900 / 450.0 / 2.0 / 3 / 6000.0`), `max_scale = 3.5` → `4.0`, `hold_ms = 450` → `550` | Yes, once as `config_version = 8` |
-| **v2–v3** | `max_scale = 3.5` → `4.0`, `hold_ms = 450` → `550`, untouched v2–v5 sensitivity → v7 | No |
-| **v4** | `max_scale = 3.5` → `4.0`, `hold_ms = 100` → `550`, untouched v2–v5 sensitivity → v7 | No |
-| **v5–v6** | `max_scale = 3.5` → `4.0`, `hold_ms = 600` → `550`, `shrink_ms = 280` → `240`, untouched v2–v5/v6 sensitivity → v7 | No |
-| **v7** | `max_scale = 3.5` → `4.0`, `hold_ms = 600` → `550`, `shrink_ms = 230` → `240` | No |
-| **v8** | All explicit values kept verbatim (including `3.5`, `600`, `230`, `280`, `140/100/120`, or `max_box_px = 0.0`) | No |
+| **v1** (missing / `1`) | sensitivity → v7 (`900 / 450.0 / 2.0 / 3 / 6000.0`), `hold_ms = 450` → `550` | Yes, once as `config_version = 9` |
+| **v2–v3** | `hold_ms = 450` → `550`, untouched v2–v5 sensitivity → v7 | No |
+| **v4** | `hold_ms = 100` → `550`, untouched v2–v5 sensitivity → v7 | No |
+| **v5–v6** | `hold_ms = 600` → `550`, `shrink_ms = 280` → `240`, untouched v2–v5/v6 sensitivity → v7 | No |
+| **v7** | `hold_ms = 600` → `550`, `shrink_ms = 230` → `240` | No |
+| **v8** | `max_scale = 4.0` → `3.5` | No |
+| **v9** | All explicit values kept verbatim (including `4.0`, `600`, `230`, `280`, `140/100/120`, or `max_box_px = 0.0`) | No |
 
 Custom user overrides in any version are always preserved verbatim.
 `render_toml` round-trips all fields.
@@ -327,49 +332,52 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
 
 ## Verification Status
 
-* `cargo test` — **105 passed, 0 failed, 0 ignored** (0 warnings; covers v8
-  defaults `150 / 550 / 240 ms` and `max_scale = 4.0`, single-pass v1→v8
-  migration, backward-compatible v2–v7 in-memory migration of untouched
-  `max_scale`, `hold_ms`, `shrink_ms`, and sensitivity defaults without
-  rewriting files, custom override and explicit v8 preservation, `max_box_px =
-  0.0`, clamping, opt-in `drop_shadow`, UTF-8 BOM + 64 KiB cap + corrupt
-  binary/NUL handling; tight wrist wiggles and wide 2,500–4,000-count high-DPI
-  shakes across 3 reversals, apex pauses and diagonals, `arm_reinflate_after`
-  stale-swing rejection and tightened `push_reinflate`; suppression TTL cache,
-  Unicode case-folding, UIPI fail-closed fallback, multi-monitor checks;
-  `150 / 550 / 240 ms` `PopTimeline` curves, normalized critically damped
-  `ω = 7.0` shrink with immediate departure and exact `1.0x` settle,
-  proportional hold ceiling, bounded reinflate, `Shrink -> Done` guarantee,
-  `is_valid_active_scale` and `Overlay::hide`; `message_age_ms` wrap safety
-  and modal tray menu cancellation; clamped premultiplied Catmull-Rom bicubic
-  + area downscale + opt-in drop shadow + subpixel hotspot invariance;
-  cursor-agnostic capture + `arrow_only_pop` live `IDC_ARROW` / `OCR_NORMAL`
-  substitution over `IDC_IBEAM`/`IDC_HAND`/non-arrow cursors, mid-pop
-  `Arrow -> Hand -> IBeam -> SizeWE -> custom -> Arrow` stability, hidden-cursor rejection; raw
-  input queue/header/flags; tray menu & icon resource sync; debug no-op).
+* `cargo test` — **109 passed, 0 failed, 0 ignored** (0 warnings; covers v9
+  defaults `150 / 550 / 240 ms` and `max_scale = 3.5`, single-pass v1→v9
+  migration, backward-compatible v2–v8 in-memory migration including v8
+  untouched `4.0 -> 3.5` without rewriting files, custom override and explicit
+  v9 preservation, `max_box_px = 0.0`, clamping, opt-in `drop_shadow`, UTF-8
+  BOM + 64 KiB cap + corrupt binary/NUL handling; tight wrist wiggles and wide
+  2,500–4,000-count high-DPI shakes across 3 reversals, apex pauses and
+  diagonals, `arm_reinflate_after` stale-swing rejection and tightened
+  `push_reinflate` (`1.5x` vel / `16 px`); suppression TTL cache, Unicode
+  case-folding, UIPI fail-closed fallback, multi-monitor checks; `150 / 550 /
+  240 ms` `PopTimeline` curves, normalized critically damped `ω = 7.0` shrink
+  with immediate departure and exact `1.0x` settle, tightened `Hold` refresh
+  (`>= 2` reversals, `>= 24` counts, `1.25x` vel) and single-aiming-reversal
+  rejection, `(hold_ms * 2.0).min(1100.0).max(hold_ms)` ceiling, bounded
+  reinflate, `Shrink -> Done` guarantee, `is_valid_active_scale`,
+  `dwm_spin_guard_sleep`, and `Overlay::hide`; `message_age_ms` wrap safety,
+  `should_rearm_reinflate_window` rising-edge guard, and modal tray menu
+  cancellation; clamped premultiplied Catmull-Rom bicubic + area downscale +
+  opt-in drop shadow + subpixel hotspot invariance; cursor-agnostic capture +
+  universal `arrow_only_pop` live `IDC_ARROW` / `OCR_NORMAL` substitution over
+  all visible non-arrow cursors, mid-pop
+  `Arrow -> Hand -> IBeam -> SizeWE -> custom -> Arrow` stability,
+  hidden-cursor rejection; raw input queue/header/flags; tray menu & icon
+  resource sync; debug no-op).
 * `cargo build --release --target-dir %TEMP%\cursorpop-release-check` —
   **0 errors, 0 warnings** (built isolated because live `cursorpop.exe`
-  PID `26292` kept `target\release\cursorpop.exe` locked and untouched);
-  `%TEMP%\cursorpop-release-check\release\cursorpop.exe` is **602,112 bytes
-  (588.0 KiB)**, SHA-256
-  `F6BF0EF85A27406E66CF319A7FFA2E2BBD1B628C8F51974A57FD2C87181A0A0A`,
+  PID `29408` kept `target\release\cursorpop.exe` locked and untouched);
+  `%TEMP%\cursorpop-release-check\release\cursorpop.exe` is **602,624 bytes
+  (588.5 KiB)**, SHA-256
+  `2B5FE6AB5519F3A032AA4805F7DEC5E517D1913F08AFC529FFC810E239556E0E`,
   `RT_GROUP_ICON id=1` present (`118 B`, 8 entries).
 * Memory benchmark (`cargo test memory_footprint -- --nocapture`, debug
   harness with clamped bicubic + `drop_shadow = true`):
-  * before: `PrivateUsage = 1,638,400 B (1.56 MiB)`, `WorkingSetSize = 8,749,056 B (8.34 MiB)`
-  * after 1 warmup cycle: `PrivateUsage = 1,732,608 B (1.65 MiB)`, `WorkingSetSize = 9,682,944 B (9.23 MiB)`
-  * after 20 cycles: `PrivateUsage = 1,732,608 B (1.65 MiB)`, `WorkingSetSize = 9,691,136 B (9.24 MiB)`
+  * before: `PrivateUsage = 1,642,496 B (1.57 MiB)`, `WorkingSetSize = 8,757,248 B (8.35 MiB)`
+  * after 1 warmup cycle: `PrivateUsage = 1,736,704 B (1.66 MiB)`, `WorkingSetSize = 9,728,000 B (9.28 MiB)`
+  * after 20 cycles: `PrivateUsage = 1,736,704 B (1.66 MiB)`, `WorkingSetSize = 9,732,096 B (9.28 MiB)`
   * net post-warmup `PrivateUsage` growth: **0 B**.
 * `devkit.check()` and `devkit.audit()` results are recorded in the handoff
   for this change.
-* Live `cursorpop.exe` (PID `26292`) was neither force-killed nor replaced.
+* Live `cursorpop.exe` (PID `29408`) was neither force-killed nor replaced.
 
 Not verified (new build not launched):
 
-* Live desktop verification of `IDC_IBEAM` / `IDC_HAND` arrow substitution,
-  hotspot lock over text fields (including custom cursor themes like
-  `Moga-White-Free`), v8 `150 / 550 / 240 ms` + `4.0x` feel with `ω = 7.0`
-  shrink, multi-monitor/DPI rebase, and real-world game/app suppression.
+* Live desktop feel of v9 `max_scale = 3.5` + `150 / 550 / 240 ms` with
+  tightened `Hold` refresh, rising-edge `can_reinflate` re-arming, `DwmFlush`
+  4 ms spin guard, multi-monitor/DPI rebase, and real-world app/game suppression.
 
 ## Accepted Windows Compositor / Overlay Limits
 

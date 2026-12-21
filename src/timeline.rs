@@ -39,6 +39,13 @@ const HOLD_ENERGY_WINDOW_MS: u64 = 35;
 const HOLD_ENERGY_MAX_SPAN_MS: u64 = 120;
 /// Minimum horizontal delta (counts) considered part of an active hold shake.
 const HOLD_MIN_STEP_COUNTS: f32 = 2.0;
+/// Require at least 2 direction reversals (3 swings) in a hold window so a
+/// single post-shake aiming correction cannot keep `Hold` pinned open.
+const HOLD_MIN_REVERSALS: u8 = 2;
+/// Minimum accumulated horizontal travel (counts) inside a hold window.
+const HOLD_MIN_WINDOW_DIST: f32 = 24.0;
+/// Extra velocity margin required for raw deltas to refresh `Hold`.
+const HOLD_REFRESH_VEL_MULT: f32 = 1.25;
 
 /// Snappy cubic ease-out on `[0, 1]`: fast initial pop, smooth cushion to peak.
 #[inline]
@@ -84,7 +91,7 @@ pub struct PopConfig {
 impl Default for PopConfig {
     fn default() -> Self {
         Self {
-            max_scale: 4.0,
+            max_scale: 3.5,
             grow_ms: DEFAULT_GROW_MS,
             hold_ms: DEFAULT_HOLD_MS,
             shrink_ms: DEFAULT_SHRINK_MS,
@@ -150,7 +157,7 @@ impl PopTimeline {
         let max_scale = if max_scale.is_finite() {
             max_scale.clamp(1.0, 8.0)
         } else {
-            4.0
+            3.5
         };
         let grow_ms = if grow_ms.is_finite() {
             grow_ms.clamp(1.0, 5000.0)
@@ -172,17 +179,17 @@ impl PopTimeline {
         } else {
             450.0
         };
-        // Scale hold ceiling proportionally with `hold_ms` (capped at 1500 ms,
-        // never truncating an explicit `hold_ms > 1500`).
+        // Scale hold ceiling proportionally with `hold_ms` (capped at 1100 ms,
+        // never truncating an explicit `hold_ms > 1100`).
         let max_hold_total_ms = if hold_ms > 0.0 {
-            (hold_ms * 3.0).min(1500.0).max(hold_ms)
+            (hold_ms * 2.0).min(1100.0).max(hold_ms)
         } else {
             0.0
         };
         let single_pass_ms = grow_ms + max_hold_total_ms + shrink_ms;
-        let max_pop_total_ms = (single_pass_ms * 2.5)
-            .max(single_pass_ms + 1000.0)
-            .min(10_000.0);
+        let max_pop_total_ms = (single_pass_ms * 2.0)
+            .max(single_pass_ms + 500.0)
+            .min(5000.0);
         Self {
             max_scale,
             grow_ms,
@@ -438,9 +445,13 @@ impl PopTimeline {
         let win_ms = t_ms.saturating_sub(start);
         if win_ms >= HOLD_ENERGY_WINDOW_MS {
             let mut refreshed = false;
-            if self.energy_reversals >= 1 {
+            if self.energy_reversals >= HOLD_MIN_REVERSALS
+                && self.energy_dist >= HOLD_MIN_WINDOW_DIST
+            {
                 let speed = self.energy_dist * 1000.0 / win_ms as f32;
-                refreshed = self.notify_motion_speed(speed);
+                if speed >= self.hold_refresh_velocity * HOLD_REFRESH_VEL_MULT {
+                    refreshed = self.notify_motion_speed(speed);
+                }
             }
             self.energy_window_start_ms = Some(t_ms);
             self.energy_dist = 0.0;
@@ -504,7 +515,7 @@ mod tests {
         assert_eq!(DEFAULT_HOLD_MS, 550.0);
         assert_eq!(DEFAULT_SHRINK_MS, 240.0);
 
-        let max = 4.0f32;
+        let max = 3.5f32;
         let mut tl =
             PopTimeline::new(max, DEFAULT_GROW_MS, DEFAULT_HOLD_MS, DEFAULT_SHRINK_MS, 450.0);
 
@@ -579,18 +590,21 @@ mod tests {
     #[test]
     fn short_hold_scales_max_hold_proportionally_without_flat_floor() {
         let short = PopTimeline::new(3.5, 140.0, 100.0, 120.0, 450.0);
-        assert_eq!(short.max_hold_total_ms, 300.0);
+        assert_eq!(short.max_hold_total_ms, 200.0);
 
-        let default_hold = PopTimeline::new(3.5, 150.0, 600.0, 230.0, 450.0);
-        assert_eq!(default_hold.max_hold_total_ms, 1500.0);
+        let default_hold = PopTimeline::new(3.5, 150.0, 550.0, 240.0, 450.0);
+        assert_eq!(default_hold.max_hold_total_ms, 1100.0);
+
+        let v7_hold = PopTimeline::new(3.5, 150.0, 600.0, 230.0, 450.0);
+        assert_eq!(v7_hold.max_hold_total_ms, 1100.0);
 
         let long_hold = PopTimeline::new(3.5, 150.0, 2000.0, 230.0, 450.0);
         assert_eq!(long_hold.max_hold_total_ms, 2000.0);
 
-        // Verify continuous oscillating shaking cannot hold a 100 ms pop open past 300 ms.
+        // Verify continuous oscillating shaking cannot hold a 100 ms pop open past 200 ms.
         let mut tl = PopTimeline::new(3.5, 140.0, 100.0, 120.0, 450.0);
         tl.advance(140.0); // enter Hold
-        for i in 0..31 {
+        for i in 0..21 {
             let t = 1_000 + i * 10;
             let dx = if (i / 2) % 2 == 0 { 15.0 } else { -15.0 };
             tl.notify_raw_delta(dx, 0.0, t);
@@ -598,9 +612,28 @@ mod tests {
         }
         assert!(
             tl.is_shrinking() || tl.is_done(),
-            "100 ms hold must exit into Shrink by 300 ms, phase={:?}",
+            "100 ms hold must exit into Shrink by 200 ms, phase={:?}",
             tl.phase()
         );
+    }
+
+    #[test]
+    fn single_aiming_reversal_in_hold_does_not_extend_hold() {
+        let mut tl = PopTimeline::new(3.5, 150.0, 550.0, 240.0, 450.0);
+        tl.advance(150.0); // enter Hold
+        tl.advance(200.0); // remaining_ms = 350.0
+
+        // Single aiming correction (1 reversal, fast enough if unchecked) must NOT refresh Hold.
+        assert!(!tl.notify_raw_delta(14.0, 0.0, 1_000));
+        assert!(!tl.notify_raw_delta(14.0, 0.0, 1_015));
+        assert!(!tl.notify_raw_delta(-14.0, 0.0, 1_040));
+
+        // Genuine 2-reversal oscillating burst >= 24 counts and >= 1.25x velocity DOES refresh Hold.
+        let mut refreshed = false;
+        for (i, &dx) in [20.0f32, -20.0, 20.0, -20.0].iter().enumerate() {
+            refreshed |= tl.notify_raw_delta(dx, 0.0, 2_000 + i as u64 * 12);
+        }
+        assert!(refreshed, "2+ reversal high-velocity shake must refresh Hold");
     }
 
     #[test]
@@ -730,7 +763,7 @@ mod tests {
             matches!(osc.phase(), PopPhase::Hold { .. }),
             "active oscillating shake should extend Hold past 600 ms"
         );
-        // Continuing past the hard hold cap (1500 ms) must still force Shrink -> Done.
+        // Continuing past the hard hold cap (1100 ms) must still force Shrink -> Done.
         for i in 90..350 {
             let t = 2_000 + i * 10;
             let dir = if (i / 2) % 2 == 0 { 15.0 } else { -15.0 };

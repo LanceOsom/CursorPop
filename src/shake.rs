@@ -252,8 +252,8 @@ impl ShakeDetector {
             return false;
         }
         let needed = self.params.min_reversals.min(2);
-        let min_vel = self.params.min_velocity * 1.35;
-        let min_swing_dist = (self.params.min_step_px * 4.0).max(14.0);
+        let min_vel = self.params.min_velocity * 1.5;
+        let min_swing_dist = (self.params.min_step_px * 4.5).max(16.0);
         self.evaluate_with_reversals(t_ms, needed, min_vel, min_swing_dist, false, true)
             == PushOutcome::Triggered
     }
@@ -1107,17 +1107,21 @@ mod tests {
         assert!(!det.push_reinflate(-25.0, 0.0, 1_975));
         assert!(!det.push_reinflate(25.0, 0.0, 1_990));
 
-        // Mild deceleration swings (>= 2000 ms) below tightened 1.35x vel / 14px dist
+        // Mild deceleration swings (>= 2000 ms) below tightened 1.5x vel / 16px dist
         // also stay ignored.
         assert!(!det.push_reinflate(12.0, 0.0, 2_010));
         assert!(!det.push_reinflate(-12.0, 0.0, 2_022));
         assert!(!det.push_reinflate(12.0, 0.0, 2_034));
+        det.reset();
+        assert!(!det.push_reinflate(15.0, 0.0, 2_050));
+        assert!(!det.push_reinflate(-15.0, 0.0, 2_075));
+        assert!(!det.push_reinflate(15.0, 0.0, 2_100));
 
         // Fresh high-velocity alternating burst >= 2000 ms triggers reinflate.
         det.reset();
-        assert!(!det.push_reinflate(20.0, 0.0, 2_100));
-        assert!(!det.push_reinflate(-20.0, 0.0, 2_112));
-        assert!(det.push_reinflate(20.0, 0.0, 2_124));
+        assert!(!det.push_reinflate(20.0, 0.0, 2_120));
+        assert!(!det.push_reinflate(-20.0, 0.0, 2_132));
+        assert!(det.push_reinflate(20.0, 0.0, 2_144));
     }
 
     #[test]

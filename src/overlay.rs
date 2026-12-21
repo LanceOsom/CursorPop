@@ -59,6 +59,11 @@ use crate::timeline::{PhaseKind, PopConfig, PopTimeline};
 
 /// Fallback pacing interval when DWM composition / `DwmFlush` is unavailable.
 pub const FALLBACK_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+/// Minimum frame interval (250 Hz cap) applied only when `DwmFlush()` returns
+/// non-blockingly (`< DWM_FAST_RETURN_THRESHOLD`), preventing busy-spin DWM
+/// queue saturation on hybrid-GPU / VRR laptops.
+const MIN_DWM_FRAME_INTERVAL: Duration = Duration::from_micros(4_000);
+const DWM_FAST_RETURN_THRESHOLD: Duration = Duration::from_millis(2);
 /// Maximum bytes read from a `.cur` file header when probing multi-frame packs.
 const MAX_CUR_HEADER_BYTES: u64 = 4096;
 /// Tear down the overlay cleanly if `GetCursorPos` or `UpdateLayeredWindow`
@@ -797,6 +802,14 @@ fn dib_info(w: u32, h: u32, bit_count: u16) -> BITMAPINFO {
 // Frame pacing (DwmFlush when available, high-res Instant fallback)
 // ---------------------------------------------------------------------------
 
+fn dwm_spin_guard_sleep(dwm_elapsed: Duration, since_last_frame: Duration) -> Option<Duration> {
+    if dwm_elapsed < DWM_FAST_RETURN_THRESHOLD && since_last_frame < MIN_DWM_FRAME_INTERVAL {
+        Some(MIN_DWM_FRAME_INTERVAL - since_last_frame)
+    } else {
+        None
+    }
+}
+
 pub struct FramePacer {
     dwm_ok: bool,
     dwm_checked: bool,
@@ -829,8 +842,24 @@ impl FramePacer {
                 }
             }
             if self.dwm_ok {
+                let before = Instant::now();
                 let hr = unsafe { DwmFlush() };
+                let after = Instant::now();
                 if hr >= 0 {
+                    let dwm_elapsed = after.saturating_duration_since(before);
+                    if dwm_elapsed > Duration::from_millis(100) {
+                        dlog!(
+                            "anim: slow DwmFlush ({:.1} ms)",
+                            dwm_elapsed.as_secs_f32() * 1000.0
+                        );
+                    }
+                    if let Some(prev) = self.last_frame {
+                        if let Some(delay) =
+                            dwm_spin_guard_sleep(dwm_elapsed, after.saturating_duration_since(prev))
+                        {
+                            std::thread::sleep(delay);
+                        }
+                    }
                     self.last_frame = Some(Instant::now());
                     return;
                 }
@@ -1356,7 +1385,7 @@ impl Animator {
         let max_scale = if pop.max_scale.is_finite() {
             pop.max_scale.clamp(1.0, 8.0)
         } else {
-            4.0
+            3.5
         };
         let system_dpi = unsafe { GetDpiForSystem() };
         let (monitor, dpi, window_hwnd) = match cursor_pos() {
@@ -2150,6 +2179,29 @@ mod tests {
         assert!(!is_valid_active_scale(1.00005, PhaseKind::Shrink));
         assert!(is_valid_active_scale(1.01, PhaseKind::Shrink));
         assert!(is_valid_active_scale(3.5, PhaseKind::Hold));
+    }
+
+    #[test]
+    fn dwm_spin_guard_caps_nonblocking_flush_without_delaying_real_vsync() {
+        // Non-blocking DwmFlush (< 2 ms) returning too soon after previous frame sleeps remainder to 4 ms.
+        assert_eq!(
+            dwm_spin_guard_sleep(Duration::from_micros(300), Duration::from_micros(1_000)),
+            Some(Duration::from_micros(3_000))
+        );
+        // Non-blocking DwmFlush already spaced >= 4 ms needs no extra sleep.
+        assert_eq!(
+            dwm_spin_guard_sleep(Duration::from_micros(300), Duration::from_micros(4_500)),
+            None
+        );
+        // Real vsync wait (>= 2 ms, e.g. 240 Hz = 4.16 ms or 60 Hz = 16.6 ms) never adds sleep.
+        assert_eq!(
+            dwm_spin_guard_sleep(Duration::from_millis(4), Duration::from_micros(1_500)),
+            None
+        );
+        assert_eq!(
+            dwm_spin_guard_sleep(Duration::from_millis(16), Duration::from_millis(16)),
+            None
+        );
     }
 
     #[test]
