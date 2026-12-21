@@ -24,9 +24,9 @@ pub const DEFAULT_HOLD_MS: f32 = 550.0;
 /// Default normalized critically damped shrink duration (ms).
 pub const DEFAULT_SHRINK_MS: f32 = 240.0;
 /// Default minimum pop scale for gentle shakes near `min_velocity`.
-pub const DEFAULT_MIN_POP_SCALE: f32 = 1.8;
+pub const DEFAULT_MIN_POP_SCALE: f32 = 1.45;
 /// Default shake velocity (counts/sec) that reaches full `max_scale`.
-pub const DEFAULT_MAX_VELOCITY_FOR_FULL_SCALE: f32 = 2800.0;
+pub const DEFAULT_MAX_VELOCITY_FOR_FULL_SCALE: f32 = 4200.0;
 
 /// Decay rate of the critically damped (`ζ = 1.0`) shrink spring over `[0, 1]`.
 const SHRINK_SPRING_OMEGA: f32 = 7.0;
@@ -81,10 +81,10 @@ pub fn shrink_remaining_fraction(t: f32) -> f32 {
     ((f(t) - f1) / denom).clamp(0.0, 1.0)
 }
 
-/// Pure, deterministic speed-to-scale curve with smooth quadratic ease-out
-/// (`1 - (1 - t)^2`): gentle shakes near `min_velocity` land at
-/// `min_pop_scale`, moderate shakes feel distinct, and frantic shakes at or
-/// above `max_velocity_for_full_scale` clamp cleanly at `max_scale`.
+/// Pure, deterministic linear speed-to-scale curve: gentle shakes near
+/// `min_velocity` land at `min_pop_scale`, moderate shakes scale gradually and
+/// proportionally, and frantic shakes at or above `max_velocity_for_full_scale`
+/// clamp cleanly at `max_scale`.
 #[inline]
 pub fn velocity_to_target_scale(
     velocity: f32,
@@ -109,7 +109,7 @@ pub fn velocity_to_target_scale(
     let min_v = if min_velocity.is_finite() {
         min_velocity.max(0.0)
     } else {
-        450.0
+        550.0
     };
     let max_v = if max_velocity_for_full_scale.is_finite() {
         max_velocity_for_full_scale.max(min_v)
@@ -126,8 +126,7 @@ pub fn velocity_to_target_scale(
     } else {
         ((velocity - min_v) / denom).clamp(0.0, 1.0)
     };
-    let eased = 1.0 - (1.0 - t) * (1.0 - t);
-    (min_s + (max_s - min_s) * eased).clamp(min_s, max_s)
+    (min_s + (max_s - min_s) * t).clamp(min_s, max_s)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -149,13 +148,13 @@ impl Default for PopConfig {
         Self {
             max_scale: 3.5,
             min_pop_scale: DEFAULT_MIN_POP_SCALE,
-            min_velocity: 450.0,
+            min_velocity: 550.0,
             max_velocity_for_full_scale: DEFAULT_MAX_VELOCITY_FOR_FULL_SCALE,
             grow_ms: DEFAULT_GROW_MS,
             hold_ms: DEFAULT_HOLD_MS,
             shrink_ms: DEFAULT_SHRINK_MS,
             drop_shadow: false,
-            hold_refresh_velocity: 450.0,
+            hold_refresh_velocity: 550.0,
         }
     }
 }
@@ -242,7 +241,7 @@ impl PopTimeline {
         let min_velocity = if pop.min_velocity.is_finite() {
             pop.min_velocity.max(50.0)
         } else {
-            450.0
+            550.0
         };
         let max_velocity_for_full_scale = if pop.max_velocity_for_full_scale.is_finite() {
             pop.max_velocity_for_full_scale.max(min_velocity)
@@ -1130,51 +1129,51 @@ mod tests {
 
     #[test]
     fn velocity_to_target_scale_maps_low_mid_high_and_clamps_cleanly() {
-        let low = velocity_to_target_scale(450.0, 450.0, 2800.0, 1.8, 3.5);
-        assert!((low - 1.8).abs() < 1e-4, "low={low}");
+        let low = velocity_to_target_scale(550.0, 550.0, 4200.0, 1.45, 3.5);
+        assert!((low - 1.45).abs() < 1e-4, "low={low}");
 
-        let below = velocity_to_target_scale(100.0, 450.0, 2800.0, 1.8, 3.5);
-        assert!((below - 1.8).abs() < 1e-4, "below={below}");
+        let below = velocity_to_target_scale(100.0, 550.0, 4200.0, 1.45, 3.5);
+        assert!((below - 1.45).abs() < 1e-4, "below={below}");
 
-        let mid_v = (450.0 + 2800.0) * 0.5;
-        let mid = velocity_to_target_scale(mid_v, 450.0, 2800.0, 1.8, 3.5);
-        // Quadratic ease-out at t=0.5 is 0.75 -> 1.8 + 1.7 * 0.75 = 3.075
-        assert!(mid > 1.8 && mid < 3.5, "mid={mid}");
-        assert!((mid - 3.075).abs() < 1e-3, "mid={mid}");
+        let mid_v = (550.0 + 4200.0) * 0.5; // 2375.0
+        let mid = velocity_to_target_scale(mid_v, 550.0, 4200.0, 1.45, 3.5);
+        // Linear at t=0.5 -> 1.45 + 2.05 * 0.5 = 2.475
+        assert!(mid > 1.45 && mid < 3.5, "mid={mid}");
+        assert!((mid - 2.475).abs() < 1e-3, "mid={mid}");
 
-        let quarter_v = 450.0 + (2800.0 - 450.0) * 0.25;
-        let quarter = velocity_to_target_scale(quarter_v, 450.0, 2800.0, 1.8, 3.5);
-        assert!(quarter > low && quarter < mid, "q={quarter}");
+        let quarter_v = 550.0 + (4200.0 - 550.0) * 0.25; // 1462.5
+        let quarter = velocity_to_target_scale(quarter_v, 550.0, 4200.0, 1.45, 3.5);
+        assert!((quarter - 1.9625).abs() < 1e-3, "q={quarter}");
 
-        let high = velocity_to_target_scale(2800.0, 450.0, 2800.0, 1.8, 3.5);
+        let high = velocity_to_target_scale(4200.0, 550.0, 4200.0, 1.45, 3.5);
         assert!((high - 3.5).abs() < 1e-4, "high={high}");
 
-        let over = velocity_to_target_scale(9000.0, 450.0, 2800.0, 1.8, 3.5);
+        let over = velocity_to_target_scale(9000.0, 550.0, 4200.0, 1.45, 3.5);
         assert!((over - 3.5).abs() < 1e-4, "over={over}");
 
-        // Clamps min_pop_scale <= max_scale when user lowers max_scale below 1.8.
-        let small_max = velocity_to_target_scale(450.0, 450.0, 2800.0, 1.8, 1.5);
-        assert!((small_max - 1.5).abs() < 1e-4, "small_max={small_max}");
+        // Clamps min_pop_scale <= max_scale when user lowers max_scale below 1.45.
+        let small_max = velocity_to_target_scale(550.0, 550.0, 4200.0, 1.45, 1.3);
+        assert!((small_max - 1.3).abs() < 1e-4, "small_max={small_max}");
     }
 
     #[test]
     fn mid_pop_faster_shake_ratchets_target_upward_without_breaking_hold_cap() {
         let cfg = PopConfig::default();
-        let mut tl = PopTimeline::from_config(&cfg, 450.0);
-        assert!((tl.target_scale() - 1.8).abs() < 1e-4);
+        let mut tl = PopTimeline::from_config(&cfg, 550.0);
+        assert!((tl.target_scale() - 1.45).abs() < 1e-4);
 
         // Slow aiming reversal must NOT ratchet target_scale.
         assert!(!tl.notify_raw_delta_detailed(10.0, 0.0, 1_000).ratcheted);
         assert!(!tl.notify_raw_delta_detailed(-10.0, 0.0, 1_020).ratcheted);
-        assert!((tl.target_scale() - 1.8).abs() < 1e-4);
+        assert!((tl.target_scale() - 1.45).abs() < 1e-4);
 
-        // Enter Hold at gentle 1.8x.
-        assert!((tl.advance(150.0).unwrap() - 1.8).abs() < 1e-4);
+        // Enter Hold at gentle 1.45x.
+        assert!((tl.advance(150.0).unwrap() - 1.45).abs() < 1e-4);
         assert!(matches!(tl.phase(), PopPhase::Hold { .. }));
 
-        // Fast 2-reversal oscillating burst ratchets upward smoothly to 3.5x.
+        // Fast 2-reversal oscillating burst (> 4200 counts/s) ratchets upward smoothly to 3.5x.
         let mut ratcheted = false;
-        for (i, &dx) in [35.0f32, -35.0, 35.0, -35.0].iter().enumerate() {
+        for (i, &dx) in [55.0f32, -55.0, 55.0, -55.0].iter().enumerate() {
             let upd = tl.notify_raw_delta_detailed(dx, 0.0, 2_000 + i as u64 * 12);
             ratcheted |= upd.ratcheted;
         }
@@ -1184,7 +1183,7 @@ mod tests {
         // Glide smoothly up without snapping.
         let first_glide = tl.advance(10.0).unwrap();
         assert!(
-            first_glide > 1.8 && first_glide < 3.5,
+            first_glide > 1.45 && first_glide < 3.5,
             "expected smooth upward glide, got {first_glide}"
         );
         let after_glide = tl.advance(200.0).unwrap();
@@ -1193,7 +1192,7 @@ mod tests {
         // Continuous frantic shaking still respects max_hold_total_ms (1100 ms).
         for i in 0..200 {
             let t = 3_000 + i * 10;
-            let dx = if (i / 2) % 2 == 0 { 40.0 } else { -40.0 };
+            let dx = if (i / 2) % 2 == 0 { 55.0 } else { -55.0 };
             tl.notify_raw_delta_detailed(dx, 0.0, t);
             if tl.advance(10.0).is_none() {
                 break;
@@ -1205,8 +1204,8 @@ mod tests {
     #[test]
     fn shrink_from_partial_dynamic_scale_decays_smoothly_to_one_without_jumping() {
         let cfg = PopConfig::default();
-        let partial_vel = 620.0;
-        let expected_target = velocity_to_target_scale(partial_vel, 450.0, 2800.0, 1.8, 3.5);
+        let partial_vel = 1700.0;
+        let expected_target = velocity_to_target_scale(partial_vel, 550.0, 4200.0, 1.45, 3.5);
         assert!(expected_target > 1.9 && expected_target < 2.3, "target={expected_target}");
 
         let mut tl = PopTimeline::from_config(&cfg, partial_vel);

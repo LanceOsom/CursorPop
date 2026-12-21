@@ -43,7 +43,12 @@ pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 ///   duplicate 1x system cursor underneath the enlarged overlay. Missing keys
 ///   in v1–v9 configs default to `true` in memory without rewriting v2–v9
 ///   files on disk; explicit user overrides are preserved verbatim.
-pub const CONFIG_VERSION: u32 = 10;
+/// * v11: slight sensitivity reduction (`min_velocity = 550.0`,
+///   `min_step_px = 3.0`; `window_ms = 900`, `min_reversals = 3`,
+///   `max_box_px = 6000.0` unchanged). Untouched v7–v10 defaults (`450.0` /
+///   `2.0`) upgrade in memory to `550.0` / `3.0` without rewriting files;
+///   explicit custom overrides and v11 choices are preserved verbatim.
+pub const CONFIG_VERSION: u32 = 11;
 
 pub const DEFAULT_MAX_SCALE: f32 = 3.5;
 pub const DEFAULT_GROW_MS: u32 = 150;
@@ -83,6 +88,10 @@ const V6_MIN_VELOCITY: f32 = 450.0;
 const V6_MIN_STEP_PX: f32 = 2.0;
 const V6_MIN_REVERSALS: u32 = 3;
 const V6_MAX_BOX_PX: f32 = 1200.0;
+
+/// Legacy v7-v10 sensitivity defaults trimmed in v11.
+const V7_V10_MIN_VELOCITY: f32 = 450.0;
+const V7_V10_MIN_STEP_PX: f32 = 2.0;
 
 fn missing_version() -> Option<u32> {
     None
@@ -165,8 +174,8 @@ pub struct Sensitivity {
     /// Minimum mean horizontal-dominant speed of a swing in raw mouse counts/sec.
     ///
     /// Raw input is in device counts (mickeys), independent of Windows pointer
-    /// speed. 450 counts/s catches quick short-travel wrist wiggles at 800-1600
-    /// DPI while still rejecting slow deliberate movement and gentle circles.
+    /// speed. 550 counts/s catches intentional wrist wiggles while trimming
+    /// casual-motion false triggers at 800-1600 DPI.
     pub min_velocity: f32,
     /// Minimum horizontal travel per 10 ms bucket (counts); filters jitter.
     pub min_step_px: f32,
@@ -184,8 +193,8 @@ impl Default for Sensitivity {
     fn default() -> Self {
         Self {
             window_ms: 900,
-            min_velocity: 450.0,
-            min_step_px: 2.0,
+            min_velocity: 550.0,
+            min_step_px: 3.0,
             min_reversals: 3,
             max_box_px: 6000.0,
         }
@@ -311,6 +320,13 @@ fn parse_inner(text: &str) -> Result<(Config, bool), toml::de::Error> {
         cfg.sensitivity = Sensitivity::default();
     } else if file_version == 6 && is_untouched_v6_sensitivity(&cfg.sensitivity) {
         cfg.sensitivity = Sensitivity::default();
+    } else if (7..=10).contains(&file_version) {
+        if cfg.sensitivity.min_velocity == V7_V10_MIN_VELOCITY {
+            cfg.sensitivity.min_velocity = Sensitivity::default().min_velocity;
+        }
+        if cfg.sensitivity.min_step_px == V7_V10_MIN_STEP_PX {
+            cfg.sensitivity.min_step_px = Sensitivity::default().min_step_px;
+        }
     }
     // Upgrade only exact untouched legacy defaults in memory so custom user
     // overrides and explicit v9+ choices are never clobbered.
@@ -402,7 +418,7 @@ pub fn render_toml(cfg: &Config) -> String {
     s.push_str("# Edit, save, then choose \"Reload Config\" from the tray menu.\n\n");
 
     s.push_str("# Config schema version. Files without this key hold v1 thresholds;\n");
-    s.push_str("# legacy defaults are upgraded on load, then written as v10 with\n");
+    s.push_str("# legacy defaults are upgraded on load, then written as v11 with\n");
     s.push_str("# 150/550/240 ms timings, 3.5x scale, hide_cursor_during_pop, and opt-in drop_shadow.\n");
     let _ = writeln!(s, "config_version = {}", CONFIG_VERSION);
     s.push('\n');
@@ -523,7 +539,7 @@ mod tests {
     fn defaults_match_spec() {
         let c = Config::default();
         assert_eq!(c.config_version, Some(CONFIG_VERSION));
-        assert_eq!(c.config_version, Some(10));
+        assert_eq!(c.config_version, Some(11));
         assert!(c.enabled);
         assert_eq!(c.max_scale, 3.5);
         assert_eq!(c.grow_ms, 150);
@@ -544,8 +560,8 @@ mod tests {
             ]
         );
         assert_eq!(c.sensitivity.window_ms, 900);
-        assert_eq!(c.sensitivity.min_velocity, 450.0);
-        assert_eq!(c.sensitivity.min_step_px, 2.0);
+        assert_eq!(c.sensitivity.min_velocity, 550.0);
+        assert_eq!(c.sensitivity.min_step_px, 3.0);
         assert_eq!(c.sensitivity.min_reversals, 3);
         assert_eq!(c.sensitivity.max_box_px, 6000.0);
     }
@@ -562,7 +578,7 @@ mod tests {
         assert_eq!(cfg, Config::default());
 
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("config_version = 10"));
+        assert!(text.contains("config_version = 11"));
         assert!(text.contains("max_scale = 3.5"));
         assert!(text.contains("grow_ms = 150"));
         assert!(text.contains("hold_ms = 550"));
@@ -576,8 +592,8 @@ mod tests {
         assert!(text.contains("enabled = true"));
         assert!(text.contains("[sensitivity]"));
         assert!(text.contains("window_ms = 900"));
-        assert!(text.contains("min_velocity = 450.0"));
-        assert!(text.contains("min_step_px = 2.0"));
+        assert!(text.contains("min_velocity = 550.0"));
+        assert!(text.contains("min_step_px = 3.0"));
         assert!(text.contains("min_reversals = 3"));
         assert!(text.contains("max_box_px = 6000.0"));
 
@@ -617,9 +633,9 @@ max_box_px = 120.0
         assert_eq!(cfg.hold_ms, 550, "legacy default hold_ms upgrades to 550 ms");
         assert_eq!(cfg.max_scale, 3.5, "default max_scale stays 3.5");
 
-        // The migrated file on disk now matches behaviour and is v10.
+        // The migrated file on disk now matches behaviour and is v11.
         let on_disk = fs::read_to_string(&path).unwrap();
-        assert!(on_disk.contains("config_version = 10"));
+        assert!(on_disk.contains("config_version = 11"));
         assert!(on_disk.contains("arrow_only_pop = true"));
         assert!(on_disk.contains("hide_cursor_during_pop = true"));
         assert!(on_disk.contains("max_scale = 3.5"));
@@ -628,8 +644,8 @@ max_box_px = 120.0
         assert!(on_disk.contains("shrink_ms = 240"));
         assert!(on_disk.contains("drop_shadow = false"));
         assert!(on_disk.contains("window_ms = 900"));
-        assert!(on_disk.contains("min_velocity = 450.0"));
-        assert!(on_disk.contains("min_step_px = 2.0"));
+        assert!(on_disk.contains("min_velocity = 550.0"));
+        assert!(on_disk.contains("min_step_px = 3.0"));
         assert!(on_disk.contains("min_reversals = 3"));
         assert!(on_disk.contains("max_box_px = 6000.0"));
         assert_eq!(parse(&on_disk).unwrap(), cfg);
@@ -657,7 +673,7 @@ max_box_px = 120.0
         assert_eq!(cfg.sensitivity.min_reversals, 6, "custom reversals kept");
         // Untouched v1 defaults were upgraded.
         assert_eq!(cfg.sensitivity.window_ms, 900);
-        assert_eq!(cfg.sensitivity.min_step_px, 2.0);
+        assert_eq!(cfg.sensitivity.min_step_px, 3.0);
         assert_eq!(cfg.sensitivity.max_box_px, 6000.0);
         let on_disk = fs::read_to_string(&path).unwrap();
         assert!(on_disk.contains("hold_ms = 250"));
@@ -737,7 +753,7 @@ max_box_px = 120.0
         assert_eq!(cfg.sensitivity, Sensitivity::default());
 
         let rendered = render_toml(&cfg);
-        assert!(rendered.contains("config_version = 10"));
+        assert!(rendered.contains("config_version = 11"));
         assert!(rendered.contains("arrow_only_pop = false"));
         assert_eq!(parse(&rendered).unwrap(), cfg);
     }
@@ -781,12 +797,12 @@ max_box_px = 120.0
             let v5 = parse(&format!("config_version = 5\nhold_ms = {explicit}\n")).unwrap();
             assert_eq!(v5.hold_ms, explicit, "explicit {explicit} in v5 is a user value");
             let rendered = render_toml(&v5);
-            assert!(rendered.contains("config_version = 10"));
+            assert!(rendered.contains("config_version = 11"));
             assert!(rendered.contains(&format!("hold_ms = {explicit}")));
             assert_eq!(parse(&rendered).unwrap().hold_ms, explicit);
         }
 
-        assert_eq!(CONFIG_VERSION, 10);
+        assert_eq!(CONFIG_VERSION, 11);
         assert_eq!(DEFAULT_MAX_SCALE, 3.5);
         assert_eq!(DEFAULT_GROW_MS, 150);
         assert_eq!(DEFAULT_HOLD_MS, 550);
@@ -857,6 +873,8 @@ max_box_px = 1200.0
         .unwrap();
         assert_eq!(explicit_v7.shrink_ms, 280);
         assert_eq!(explicit_v7.sensitivity.window_ms, 750);
+        assert_eq!(explicit_v7.sensitivity.min_velocity, 600.0);
+        assert_eq!(explicit_v7.sensitivity.min_step_px, 3.0);
         assert_eq!(explicit_v7.sensitivity.max_box_px, 1200.0);
 
         let uncapped = parse("config_version = 7\n[sensitivity]\nmax_box_px = 0.0\n").unwrap();
@@ -877,7 +895,7 @@ shrink_ms = 230
         fs::write(&path, untouched_v7).unwrap();
         let (cfg, created) = load_or_create(&path).unwrap();
         assert!(!created);
-        assert_eq!(cfg.config_version, Some(10));
+        assert_eq!(cfg.config_version, Some(11));
         assert_eq!(cfg.max_scale, 3.5);
         assert_eq!(cfg.grow_ms, 150);
         assert_eq!(cfg.hold_ms, 550);
@@ -924,7 +942,7 @@ shrink_ms = 240
         fs::write(&path, untouched_v8).unwrap();
         let (cfg, created) = load_or_create(&path).unwrap();
         assert!(!created);
-        assert_eq!(cfg.config_version, Some(10));
+        assert_eq!(cfg.config_version, Some(11));
         assert_eq!(cfg.max_scale, 3.5, "untouched v8 max_scale 4.0 -> 3.5 in memory");
         assert_eq!(cfg.grow_ms, 150);
         assert_eq!(cfg.hold_ms, 550);
@@ -1148,7 +1166,7 @@ shrink_ms = 240
     fn v10_hide_cursor_during_pop_defaults_true_and_preserves_overrides() {
         assert!(DEFAULT_HIDE_CURSOR_DURING_POP);
         assert!(Config::default().hide_cursor_during_pop);
-        assert_eq!(CONFIG_VERSION, 10);
+        assert_eq!(CONFIG_VERSION, 11);
 
         for version in [8u32, 9] {
             let tmp = TempDir::new("cfg-v10-default");
@@ -1160,7 +1178,7 @@ shrink_ms = 240
 
             let (cfg, created) = load_or_create(&path).unwrap();
             assert!(!created);
-            assert_eq!(cfg.config_version, Some(10));
+            assert_eq!(cfg.config_version, Some(11));
             assert!(
                 cfg.hide_cursor_during_pop,
                 "v{version} missing hide_cursor_during_pop defaults to true in memory"
@@ -1182,7 +1200,7 @@ shrink_ms = 240
 
             let (cfg, created) = load_or_create(&path).unwrap();
             assert!(!created);
-            assert_eq!(cfg.config_version, Some(10));
+            assert_eq!(cfg.config_version, Some(11));
             assert!(
                 !cfg.hide_cursor_during_pop,
                 "v{version} explicit false override must be preserved"
@@ -1195,10 +1213,62 @@ shrink_ms = 240
             );
 
             let rendered = render_toml(&cfg);
-            assert!(rendered.contains("config_version = 10"));
+            assert!(rendered.contains("config_version = 11"));
             assert!(rendered.contains("hide_cursor_during_pop = false"));
             assert_eq!(parse(&rendered).unwrap(), cfg);
         }
+    }
+
+    #[test]
+    fn v11_sensitivity_defaults_migrate_from_v7_to_v10_and_preserve_overrides() {
+        let d = Sensitivity::default();
+        assert_eq!(CONFIG_VERSION, 11);
+        assert_eq!(d.window_ms, 900);
+        assert_eq!(d.min_velocity, 550.0);
+        assert_eq!(d.min_step_px, 3.0);
+        assert_eq!(d.min_reversals, 3);
+        assert_eq!(d.max_box_px, 6000.0);
+
+        for version in [7u32, 8, 9, 10] {
+            let tmp = TempDir::new("cfg-v11-mig");
+            let path = tmp.path().join("config.toml");
+            let untouched = format!(
+                "config_version = {version}\n[sensitivity]\nwindow_ms = 900\nmin_velocity = 450.0\nmin_step_px = 2.0\nmin_reversals = 3\nmax_box_px = 6000.0\n"
+            );
+            fs::write(&path, &untouched).unwrap();
+            let (cfg, created) = load_or_create(&path).unwrap();
+            assert!(!created);
+            assert_eq!(cfg.config_version, Some(11));
+            assert_eq!(cfg.sensitivity.min_velocity, 550.0);
+            assert_eq!(cfg.sensitivity.min_step_px, 3.0);
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                untouched,
+                "v{version} file must not be rewritten on load"
+            );
+
+            let custom_path = tmp.path().join("custom.toml");
+            let custom = format!(
+                "config_version = {version}\n[sensitivity]\nmin_velocity = 620.0\nmin_step_px = 4.5\n"
+            );
+            fs::write(&custom_path, &custom).unwrap();
+            let (cfg_c, _) = load_or_create(&custom_path).unwrap();
+            assert_eq!(cfg_c.sensitivity.min_velocity, 620.0);
+            assert_eq!(cfg_c.sensitivity.min_step_px, 4.5);
+            assert_eq!(fs::read_to_string(&custom_path).unwrap(), custom);
+        }
+
+        let explicit_v11 = parse(
+            "config_version = 11\n[sensitivity]\nmin_velocity = 450.0\nmin_step_px = 2.0\n",
+        )
+        .unwrap();
+        assert_eq!(explicit_v11.sensitivity.min_velocity, 450.0);
+        assert_eq!(explicit_v11.sensitivity.min_step_px, 2.0);
+        let rendered = render_toml(&explicit_v11);
+        assert!(rendered.contains("config_version = 11"));
+        assert!(rendered.contains("min_velocity = 450.0"));
+        assert!(rendered.contains("min_step_px = 2.0"));
+        assert_eq!(parse(&rendered).unwrap(), explicit_v11);
     }
 
     #[test]

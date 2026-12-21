@@ -1192,12 +1192,12 @@ mod tests {
         };
         let gentle = run_amp(7.0);
         let moderate = run_amp(18.0);
-        let fast = run_amp(42.0);
+        let fast = run_amp(45.0);
         assert!(
             gentle < moderate && moderate < fast,
             "expected monotonic trigger velocities: gentle={gentle} moderate={moderate} fast={fast}"
         );
-        assert!(gentle >= 450.0, "gentle={gentle}");
-        assert!(fast >= 2800.0, "fast={fast}");
+        assert!(gentle >= 550.0, "gentle={gentle}");
+        assert!(fast >= 4200.0, "fast={fast}");
     }
 }
