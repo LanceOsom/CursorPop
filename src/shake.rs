@@ -129,7 +129,12 @@ impl ShakeDetector {
                 min_velocity: sensitivity.min_velocity.max(1.0),
                 min_step_px: sensitivity.min_step_px.max(0.5),
                 min_reversals: sensitivity.min_reversals.max(1) as usize,
-                max_box_px: sensitivity.max_box_px.max(1.0),
+                // `0.0` explicitly disables the bounding-box cap.
+                max_box_px: if sensitivity.max_box_px <= 0.0 {
+                    0.0
+                } else {
+                    sensitivity.max_box_px.max(1.0)
+                },
                 cooldown_ms,
             },
             last_trigger_ms: None,
@@ -429,7 +434,9 @@ impl ShakeDetector {
                 box_h,
             };
         }
-        if box_w > self.params.max_box_px || box_h > self.params.max_box_px {
+        if self.params.max_box_px > 0.0
+            && (box_w > self.params.max_box_px || box_h > self.params.max_box_px)
+        {
             return PushOutcome::TooWide {
                 box_w,
                 box_h,
@@ -559,15 +566,58 @@ mod tests {
 
     #[test]
     fn wiggle_too_slow_for_the_window_does_not_trigger() {
-        // 1.3 Hz is fast enough per swing (~624 counts/s) but four swings
-        // take > 1.1 s, far beyond the 750 ms window.
-        assert_eq!(realistic_wiggle(120.0, 1.3, 1, 3_000), None);
+        // 1.0 Hz is fast enough per swing (~480 counts/s) but four swings
+        // take > 1.5 s, far beyond the 900 ms window.
+        assert_eq!(realistic_wiggle(120.0, 1.0, 1, 3_500), None);
     }
 
     #[test]
     fn wiggle_wider_than_the_box_does_not_trigger() {
-        // +/-700 counts = 1400 counts peak-to-peak > 1200 box ("not in place").
-        assert_eq!(realistic_wiggle(700.0, 3.0, 1, 1_500), None);
+        // +/-3500 counts = 7000 counts peak-to-peak > 6000 box.
+        assert_eq!(realistic_wiggle(3500.0, 3.0, 1, 1_500), None);
+    }
+
+    #[test]
+    fn big_wide_high_dpi_shakes_trigger_reliably_and_zero_box_disables_cap() {
+        // Wide shakes of 2,500–4,000 raw counts peak-to-peak across 3 reversals
+        // (common on 1600–3200+ DPI mice) must trigger reliably.
+        for (amp, freq, poll) in [
+            (1250.0, 2.5, 1), // 2,500 counts p-p, 1000 Hz
+            (1600.0, 2.3, 2), // 3,200 counts p-p, 500 Hz
+            (2000.0, 2.2, 4), // 4,000 counts p-p, 250 Hz
+        ] {
+            let at = realistic_wiggle(amp, freq, poll, 1_500);
+            assert!(
+                at.is_some(),
+                "wide high-DPI shake amp={amp} (p-p={}) freq={freq} poll={poll}ms must trigger",
+                amp * 2.0
+            );
+        }
+
+        // Direct 4-swing wide shake (3,600 counts across 3 reversals) triggers cleanly.
+        let mut det = default_detector();
+        let mut t = 1_000u64;
+        let mut triggered = false;
+        for swing in 0..4 {
+            let dir = if swing % 2 == 0 { 1.0 } else { -1.0 };
+            for _ in 0..18 {
+                if det.push(dir * 200.0, 0.0, t) {
+                    triggered = true;
+                }
+                t += 10;
+            }
+        }
+        assert!(triggered, "3600-count 3-reversal wide shake must trigger");
+
+        // Setting `max_box_px = 0.0` disables the bounding-box cap completely
+        // while keeping velocity and reversal gates intact.
+        let mut uncapped = Sensitivity::default();
+        uncapped.max_box_px = 0.0;
+        let mut det_uncapped = ShakeDetector::new(&uncapped);
+        assert!(feed(&mut det_uncapped, &alternating_x(4, 9000.0), 16, 0).is_some());
+        // Single-direction drag still rejected even with box cap disabled.
+        let drag: Vec<(f32, f32)> = (0..60).map(|_| (50.0, 0.0)).collect();
+        assert_eq!(feed(&mut det_uncapped, &drag, 8, 5_000), None);
     }
 
     // ---- original gesture shapes ----------------------------------------
@@ -654,10 +704,9 @@ mod tests {
 
     #[test]
     fn wide_fast_scrub_across_screen_does_not_trigger() {
-        // Fast back-and-forth like scrubbing a timeline: reversals and
-        // velocity are fine, but the 1300 px bounding box is not "in place".
+        // Extreme back-and-forth across the whole desk (> 6000 px box cap).
         let mut det = default_detector();
-        let seq = alternating_x(30, 1300.0);
+        let seq = alternating_x(30, 6500.0);
         assert_eq!(feed(&mut det, &seq, 16, 0), None);
     }
 
@@ -738,7 +787,7 @@ mod tests {
 
     #[test]
     fn gaps_in_motion_break_the_shake() {
-        // 2 swings, 900 ms pause (> 750 ms window), 3 more swings: the
+        // 2 swings, 1100 ms pause (> 900 ms window), 3 more swings: the
         // second burst alone has only 3 segments (< 4 needed) and the first has aged out.
         let mut det = default_detector();
         let mut t = 0u64;
@@ -746,7 +795,7 @@ mod tests {
             det.push(if i % 2 == 0 { 14.0 } else { -14.0 }, 0.0, t);
             t += 12;
         }
-        t += 900;
+        t += 1_100;
         for i in 0..3 {
             assert!(!det.push(if i % 2 == 0 { 14.0 } else { -14.0 }, 0.0, t));
             t += 12;
@@ -926,7 +975,7 @@ mod tests {
         let mut det = default_detector();
         let mut last = PushOutcome::Idle;
         for i in 0..4 {
-            let dx = if i % 2 == 0 { 1300.0 } else { -1300.0 };
+            let dx = if i % 2 == 0 { 6500.0 } else { -6500.0 };
             last = det.push_detailed(dx, 0.0, i as u64 * 16);
         }
         match last {
@@ -935,9 +984,9 @@ mod tests {
                 box_h,
                 max_box,
             } => {
-                assert!((box_w - 1300.0).abs() < 0.01, "box_w={box_w}");
+                assert!((box_w - 6500.0).abs() < 0.01, "box_w={box_w}");
                 assert_eq!(box_h, 0.0);
-                assert_eq!(max_box, 1200.0);
+                assert_eq!(max_box, 6000.0);
             }
             other => panic!("unexpected {other:?}"),
         }

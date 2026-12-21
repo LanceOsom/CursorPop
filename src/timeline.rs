@@ -6,9 +6,11 @@
 //!   refreshes only while continued oscillating shake energy is observed,
 //!   bounded by a hard maximum hold ceiling so normal linear mouse movement
 //!   can never pin the cursor enlarged indefinitely.
-//! * **Shrink (`280 ms` default):** normalized critically damped settle
-//!   (`ζ = 1.0`, `ω = 6.0`) that reaches exact `1.0x` at `t = 1.0` and
-//!   unconditionally transitions to [`PopPhase::Done`] once `elapsed >= shrink_ms`.
+//! * **Shrink (`230 ms` default):** smooth cubic ease-in-out (smoothstep
+//!   `3t^2 - 2t^3`) that departs gently from `Hold`, glides symmetrically
+//!   through the middle (`50%` at `t = 0.5`), reaches exact `1.0x` at
+//!   `t = 1.0` with zero sticky tail, and unconditionally transitions to
+//!   [`PopPhase::Done`] once `elapsed >= shrink_ms`.
 //! * **Mid-Shrink Re-Inflation:** smoothly re-enters `Grow` from the current
 //!   instantaneous scale with proportional remaining duration.
 //!
@@ -18,11 +20,9 @@
 pub const DEFAULT_GROW_MS: f32 = 150.0;
 /// Default velocity-aware hold duration (ms) once shake energy subsides.
 pub const DEFAULT_HOLD_MS: f32 = 600.0;
-/// Default calm critically damped settle (shrink) duration (ms).
-pub const DEFAULT_SHRINK_MS: f32 = 280.0;
+/// Default smooth cubic ease-in-out shrink duration (ms).
+pub const DEFAULT_SHRINK_MS: f32 = 230.0;
 
-/// Decay rate of the critically damped (`ζ = 1.0`) shrink spring over `[0, 1]`.
-const SHRINK_SPRING_OMEGA: f32 = 6.0;
 /// Minimum measurement window (ms) for hold-refresh velocity so a single raw
 /// delta cannot compute an artificial speed spike from a 0 ms interval.
 const HOLD_ENERGY_WINDOW_MS: u64 = 35;
@@ -38,12 +38,12 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
-/// Normalized critically damped (`ζ = 1.0`, `ω = 6.0`) remaining scale fraction
-/// on `[0, 1]`: `1.0` at `t = 0` (`max_scale`), exact `0.0` at `t = 1` (`1.0x`).
+/// Smooth cubic ease-in-out (smoothstep `3t^2 - 2t^3`) remaining scale fraction
+/// on `[0, 1]`: `1.0` at `t = 0` (`max_scale`), `0.5` at `t = 0.5`, and exact
+/// `0.0` at `t = 1` (`1.0x`).
 ///
-/// Uses `(f(t) - f(1)) / (1 - f(1))` where `f(t) = (1 + ωt)e^(-ωt)`, so the
-/// settle starts with zero velocity, never bounces/overshoots, and hits exact
-/// `0.0` at `t = 1.0` with no asymptotic tail or snap.
+/// Zero-velocity start and finish eliminate both abrupt drops out of `Hold`
+/// and long asymptotic sticky tails.
 #[inline]
 pub fn shrink_remaining_fraction(t: f32) -> f32 {
     if !t.is_finite() || t >= 1.0 {
@@ -52,13 +52,8 @@ pub fn shrink_remaining_fraction(t: f32) -> f32 {
     if t <= 0.0 {
         return 1.0;
     }
-    let f = |u: f32| {
-        let x = SHRINK_SPRING_OMEGA * u;
-        (1.0 + x) * (-x).exp()
-    };
-    let f1 = f(1.0);
-    let denom = 1.0 - f1;
-    ((f(t) - f1) / denom).clamp(0.0, 1.0)
+    let ease = t * t * (3.0 - 2.0 * t);
+    (1.0 - ease).clamp(0.0, 1.0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -419,7 +414,7 @@ mod tests {
     fn apple_like_timeline_grow_hold_shrink_curves() {
         assert_eq!(DEFAULT_GROW_MS, 150.0);
         assert_eq!(DEFAULT_HOLD_MS, 600.0);
-        assert_eq!(DEFAULT_SHRINK_MS, 280.0);
+        assert_eq!(DEFAULT_SHRINK_MS, 230.0);
 
         let max = 3.5f32;
         let mut tl =
@@ -449,7 +444,7 @@ mod tests {
         }
         assert!((tl.advance(9.0).unwrap() - max).abs() < 1e-5);
 
-        // Shrink: 280 ms calm critically damped glide back to exact 1.0x.
+        // Shrink: 230 ms smooth cubic ease-in-out glide back to exact 1.0x.
         let first_shrink = tl.advance(2.0).unwrap();
         assert!(max - first_shrink < (max - 1.0) * 0.01, "soft departure from hold");
         let mut prev = first_shrink;
@@ -468,19 +463,30 @@ mod tests {
     }
 
     #[test]
-    fn normalized_shrink_curve_hits_exact_bounds_and_is_monotonic() {
+    fn ease_in_out_shrink_curve_is_symmetric_monotonic_and_has_no_cliff_or_tail() {
         assert_eq!(shrink_remaining_fraction(0.0), 1.0);
         assert_eq!(shrink_remaining_fraction(-0.5), 1.0);
         assert_eq!(shrink_remaining_fraction(1.0), 0.0);
         assert_eq!(shrink_remaining_fraction(1.5), 0.0);
         assert_eq!(shrink_remaining_fraction(f32::NAN), 0.0);
 
+        // First-half drop must be balanced (50%, never a >65% cliff).
+        let mid = shrink_remaining_fraction(0.5);
+        assert!((mid - 0.5).abs() < 1e-6, "expected 0.5 at midpoint, got {mid}");
+        assert!(1.0 - mid <= 0.65, "first-half drop must not exceed 65%");
+
+        // Symmetry: rem(t) + rem(1 - t) == 1.0 across the full curve.
         let mut prev = 1.0f32;
         for step in 1..=100 {
             let t = step as f32 / 100.0;
             let v = shrink_remaining_fraction(t);
+            let sym = shrink_remaining_fraction(1.0 - t);
             assert!(v <= prev + 1e-6, "non-monotonic at t={t}: {v} > {prev}");
             assert!((0.0..=1.0).contains(&v));
+            assert!(
+                (v + sym - 1.0).abs() < 1e-5,
+                "asymmetry at t={t}: {v} + {sym} != 1.0"
+            );
             prev = v;
         }
         assert_eq!(prev, 0.0);
@@ -572,7 +578,7 @@ mod tests {
 
     #[test]
     fn shrink_unconditionally_reaches_done_across_all_valid_durations() {
-        for &shrink_ms in &[40.0f32, 100.0, 280.0, 600.0, 1200.0, 2000.0] {
+        for &shrink_ms in &[40.0f32, 100.0, 230.0, 280.0, 600.0, 1200.0, 2000.0] {
             let mut tl = PopTimeline::new(3.5, 150.0, 100.0, shrink_ms, 450.0);
             tl.advance(150.0);
             tl.advance(100.0);

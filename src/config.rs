@@ -29,23 +29,27 @@ pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 ///   rewriting v2-v4 files; custom values (and any explicit v5+ value) are
 ///   preserved verbatim.
 /// * v6: snappier macOS-style wrist-wiggle defaults (`min_reversals = 3`,
-///   `min_velocity = 450.0`, `min_step_px = 2.0`). Untouched v2-v5 default
-///   `[sensitivity]` blocks upgrade in memory without rewriting v2-v5 files;
-///   any customized sensitivity value is preserved verbatim.
-pub const CONFIG_VERSION: u32 = 6;
+///   `min_velocity = 450.0`, `min_step_px = 2.0`).
+/// * v7: wider big-shake limits (`window_ms = 900`, `max_box_px = 6000.0`,
+///   with `0.0` disabling the bounding-box cap) and smooth cubic ease-in-out
+///   shrink (`shrink_ms = 230`). Untouched legacy defaults in v2-v6 files
+///   upgrade in memory without rewriting files; any custom override is
+///   preserved verbatim.
+pub const CONFIG_VERSION: u32 = 7;
 
 pub const DEFAULT_MAX_SCALE: f32 = 3.5;
 pub const DEFAULT_GROW_MS: u32 = 150;
 pub const DEFAULT_HOLD_MS: u32 = 600;
-pub const DEFAULT_SHRINK_MS: u32 = 280;
+pub const DEFAULT_SHRINK_MS: u32 = 230;
 pub const DEFAULT_ARROW_ONLY_POP: bool = true;
 pub const DEFAULT_DROP_SHADOW: bool = false;
 pub const DEFAULT_SUPPRESS_GAMES: bool = true;
 
-/// Legacy `hold_ms` defaults written by v1-v3 (450) and v4 (100). Kept only so
-/// old configs can be upgraded in memory without clobbering customized values.
+/// Legacy timing defaults written by older versions. Kept only so untouched
+/// defaults upgrade in memory without clobbering customized user values.
 const LEGACY_V1_V3_HOLD_MS: u32 = 450;
 const LEGACY_V4_HOLD_MS: u32 = 100;
+const LEGACY_V5_V6_SHRINK_MS: u32 = 280;
 
 /// v1 sensitivity defaults, kept only so old config files can be migrated.
 const V1_WINDOW_MS: u32 = 350;
@@ -54,14 +58,19 @@ const V1_MIN_STEP_PX: f32 = 6.0;
 const V1_MIN_REVERSALS: u32 = 4;
 const V1_MAX_BOX_PX: f32 = 120.0;
 
-/// Legacy v2-v5 sensitivity defaults, kept only so untouched v2-v5 configs
-/// upgrade in memory to the snappier v6 thresholds without clobbering custom
-/// user overrides.
+/// Legacy v2-v5 sensitivity defaults.
 const V2_V5_WINDOW_MS: u32 = 750;
 const V2_V5_MIN_VELOCITY: f32 = 600.0;
 const V2_V5_MIN_STEP_PX: f32 = 3.0;
 const V2_V5_MIN_REVERSALS: u32 = 4;
 const V2_V5_MAX_BOX_PX: f32 = 1200.0;
+
+/// Legacy v6 sensitivity defaults.
+const V6_WINDOW_MS: u32 = 750;
+const V6_MIN_VELOCITY: f32 = 450.0;
+const V6_MIN_STEP_PX: f32 = 2.0;
+const V6_MIN_REVERSALS: u32 = 3;
+const V6_MAX_BOX_PX: f32 = 1200.0;
 
 fn missing_version() -> Option<u32> {
     None
@@ -85,7 +94,7 @@ pub struct Config {
     /// How long the enlarged cursor holds at `max_scale` after shake energy
     /// subsides before shrinking back (ms). Default: 600 ms (Apple-like).
     pub hold_ms: u32,
-    /// Shrink animation duration (ms). Default: 280 ms (critically damped).
+    /// Shrink animation duration (ms). Default: 230 ms (cubic ease-in-out).
     pub shrink_ms: u32,
     /// Only pop while the active cursor is the arrow. When `true`, link hands,
     /// text I-beams, wait/appstarting, resize/crosshair and any other custom
@@ -131,7 +140,7 @@ impl Default for Config {
 pub struct Sensitivity {
     /// Sliding window in which the reversals must happen (ms).
     ///
-    /// 750 ms fits a relaxed ~3 Hz wiggle (4 swings) with room to spare.
+    /// 900 ms fits both tight wrist wiggles and wide, sweeping high-DPI shakes.
     pub window_ms: u32,
     /// Minimum mean horizontal-dominant speed of a swing in raw mouse counts/sec.
     ///
@@ -144,18 +153,21 @@ pub struct Sensitivity {
     /// Number of X-axis direction reversals required (4 swings = 3 reversals).
     pub min_reversals: u32,
     /// Maximum width/height of the path bounding box, in raw counts, that
-    /// still counts as "in place".
+    /// still counts as a shake (`0.0` disables the bounding-box cap).
+    ///
+    /// 6000 counts accommodates wide, high-DPI (1600-3200+ DPI) shakes while
+    /// still rejecting extreme full-desk timeline scrubs.
     pub max_box_px: f32,
 }
 
 impl Default for Sensitivity {
     fn default() -> Self {
         Self {
-            window_ms: 750,
+            window_ms: 900,
             min_velocity: 450.0,
             min_step_px: 2.0,
             min_reversals: 3,
-            max_box_px: 1200.0,
+            max_box_px: 6000.0,
         }
     }
 }
@@ -186,8 +198,11 @@ impl Config {
         s.min_reversals = s.min_reversals.clamp(2, 20);
         if !s.max_box_px.is_finite() {
             s.max_box_px = d.max_box_px;
+        } else if s.max_box_px <= 0.0 {
+            s.max_box_px = 0.0; // 0.0 disables the bounding-box cap
+        } else {
+            s.max_box_px = s.max_box_px.clamp(8.0, 20_000.0);
         }
-        s.max_box_px = s.max_box_px.clamp(8.0, 4000.0);
 
         self.ignore_apps.retain_mut(|a| {
             let trimmed = a.trim();
@@ -266,21 +281,26 @@ fn parse_inner(text: &str) -> Result<(Config, bool), toml::de::Error> {
 
     // A missing `config_version` means the file was generated by v1 (or
     // hand-written against the v1 defaults): upgrade only untouched fields.
-    // v2-v5 files are never rewritten on load; only an exact untouched v2-v5
-    // default sensitivity block upgrades in memory to the v6 defaults.
+    // v2-v6 files are never rewritten on load; only exact untouched legacy
+    // default sensitivity/timing values upgrade in memory to v7 defaults.
     let file_version = cfg.config_version.unwrap_or(1);
     let mut migrated = false;
     if file_version < 2 {
         migrated = migrate_v1_sensitivity(&mut cfg.sensitivity);
     } else if file_version < 6 && is_untouched_v2_v5_sensitivity(&cfg.sensitivity) {
         cfg.sensitivity = Sensitivity::default();
+    } else if file_version == 6 && is_untouched_v6_sensitivity(&cfg.sensitivity) {
+        cfg.sensitivity = Sensitivity::default();
     }
-    // Upgrade only exact untouched legacy `hold_ms` defaults in memory so
-    // custom values and explicit v5+ choices are never clobbered.
+    // Upgrade only exact untouched legacy timing defaults in memory so custom
+    // values and explicit v7+ choices are never clobbered.
     if file_version < 4 && cfg.hold_ms == LEGACY_V1_V3_HOLD_MS {
         cfg.hold_ms = DEFAULT_HOLD_MS;
     } else if file_version == 4 && cfg.hold_ms == LEGACY_V4_HOLD_MS {
         cfg.hold_ms = DEFAULT_HOLD_MS;
+    }
+    if (5..7).contains(&file_version) && cfg.shrink_ms == LEGACY_V5_V6_SHRINK_MS {
+        cfg.shrink_ms = DEFAULT_SHRINK_MS;
     }
     // Missing `arrow_only_pop` in v1/v2 files resolves to its default `true`
     // through serde; an explicit value (including `false`) is preserved.
@@ -295,6 +315,14 @@ fn is_untouched_v2_v5_sensitivity(s: &Sensitivity) -> bool {
         && s.min_step_px == V2_V5_MIN_STEP_PX
         && s.min_reversals == V2_V5_MIN_REVERSALS
         && s.max_box_px == V2_V5_MAX_BOX_PX
+}
+
+fn is_untouched_v6_sensitivity(s: &Sensitivity) -> bool {
+    s.window_ms == V6_WINDOW_MS
+        && s.min_velocity == V6_MIN_VELOCITY
+        && s.min_step_px == V6_MIN_STEP_PX
+        && s.min_reversals == V6_MIN_REVERSALS
+        && s.max_box_px == V6_MAX_BOX_PX
 }
 
 /// Parse a config from TOML text, migrate v1 thresholds, and sanitize it.
@@ -347,8 +375,8 @@ pub fn render_toml(cfg: &Config) -> String {
     s.push_str("# Edit, save, then choose \"Reload Config\" from the tray menu.\n\n");
 
     s.push_str("# Config schema version. Files without this key hold v1 thresholds;\n");
-    s.push_str("# legacy defaults are upgraded on load, then written as v6 with\n");
-    s.push_str("# Apple-like 150/600/280 ms timings, snappy shake defaults, and opt-in drop_shadow.\n");
+    s.push_str("# legacy defaults are upgraded on load, then written as v7 with\n");
+    s.push_str("# Apple-like 150/600/230 ms timings, big-shake defaults, and opt-in drop_shadow.\n");
     let _ = writeln!(s, "config_version = {}", CONFIG_VERSION);
     s.push('\n');
     let _ = writeln!(s, "# Master switch (the tray menu can also pause/resume).");
@@ -358,7 +386,7 @@ pub fn render_toml(cfg: &Config) -> String {
     let _ = writeln!(s, "max_scale = {}", fmt_f32(cfg.max_scale));
     s.push('\n');
     s.push_str("# Animation timings (ms): grow (40-1000), velocity-aware hold (0-5000),\n");
-    s.push_str("# shrink (40-2000). Defaults: 150 / 600 / 280.\n");
+    s.push_str("# shrink (40-2000). Defaults: 150 / 600 / 230.\n");
     let _ = writeln!(s, "grow_ms = {}", cfg.grow_ms);
     let _ = writeln!(s, "hold_ms = {}", cfg.hold_ms);
     let _ = writeln!(s, "shrink_ms = {}", cfg.shrink_ms);
@@ -389,7 +417,7 @@ pub fn render_toml(cfg: &Config) -> String {
     s.push_str("# Shake detector. All motion must fit inside `window_ms`.\n");
     s.push_str("# Speeds/distances are in raw mouse counts (DPI-dependent).\n");
     s.push_str("[sensitivity]\n");
-    s.push_str("# Sliding time window for the shake (ms). 750 fits a ~3 Hz wiggle.\n");
+    s.push_str("# Sliding time window for the shake (ms). 900 fits tight and wide shakes.\n");
     let _ = writeln!(s, "window_ms = {}", cfg.sensitivity.window_ms);
     s.push_str("# Minimum mean horizontal speed (raw counts/sec) per swing.\n");
     let _ = writeln!(
@@ -401,7 +429,7 @@ pub fn render_toml(cfg: &Config) -> String {
     let _ = writeln!(s, "min_step_px = {}", fmt_f32(cfg.sensitivity.min_step_px));
     s.push_str("# Required number of X-axis direction reversals (3 = 4 swings).\n");
     let _ = writeln!(s, "min_reversals = {}", cfg.sensitivity.min_reversals);
-    s.push_str("# Max width/height of the motion box (counts). 1200 ~ 1.9 cm at 1600 DPI.\n");
+    s.push_str("# Max width/height of the motion box in raw counts (0.0 disables cap).\n");
     let _ = writeln!(s, "max_box_px = {}", fmt_f32(cfg.sensitivity.max_box_px));
     s
 }
@@ -464,12 +492,12 @@ mod tests {
     fn defaults_match_spec() {
         let c = Config::default();
         assert_eq!(c.config_version, Some(CONFIG_VERSION));
-        assert_eq!(c.config_version, Some(6));
+        assert_eq!(c.config_version, Some(7));
         assert!(c.enabled);
         assert_eq!(c.max_scale, 3.5);
         assert_eq!(c.grow_ms, 150);
         assert_eq!(c.hold_ms, 600);
-        assert_eq!(c.shrink_ms, 280);
+        assert_eq!(c.shrink_ms, 230);
         assert!(c.arrow_only_pop, "arrow_only_pop defaults to true");
         assert!(!c.drop_shadow, "drop_shadow defaults to false");
         assert!(c.suppress_games, "suppress_games defaults to true");
@@ -480,11 +508,11 @@ mod tests {
                 "VALORANT-Win64-Shipping.exe".to_string()
             ]
         );
-        assert_eq!(c.sensitivity.window_ms, 750);
+        assert_eq!(c.sensitivity.window_ms, 900);
         assert_eq!(c.sensitivity.min_velocity, 450.0);
         assert_eq!(c.sensitivity.min_step_px, 2.0);
         assert_eq!(c.sensitivity.min_reversals, 3);
-        assert_eq!(c.sensitivity.max_box_px, 1200.0);
+        assert_eq!(c.sensitivity.max_box_px, 6000.0);
     }
 
     #[test]
@@ -499,11 +527,11 @@ mod tests {
         assert_eq!(cfg, Config::default());
 
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("config_version = 6"));
+        assert!(text.contains("config_version = 7"));
         assert!(text.contains("max_scale = 3.5"));
         assert!(text.contains("grow_ms = 150"));
         assert!(text.contains("hold_ms = 600"));
-        assert!(text.contains("shrink_ms = 280"));
+        assert!(text.contains("shrink_ms = 230"));
         assert!(text.contains("arrow_only_pop = true"));
         assert!(text.contains("drop_shadow = false"));
         assert!(text.contains("suppress_games = true"));
@@ -511,11 +539,11 @@ mod tests {
         assert!(text.contains("VALORANT-Win64-Shipping.exe"));
         assert!(text.contains("enabled = true"));
         assert!(text.contains("[sensitivity]"));
-        assert!(text.contains("window_ms = 750"));
+        assert!(text.contains("window_ms = 900"));
         assert!(text.contains("min_velocity = 450.0"));
         assert!(text.contains("min_step_px = 2.0"));
         assert!(text.contains("min_reversals = 3"));
-        assert!(text.contains("max_box_px = 1200.0"));
+        assert!(text.contains("max_box_px = 6000.0"));
 
         // Second call must read, not recreate.
         let (cfg2, created2) = load_or_create(&path).expect("reload config");
@@ -552,19 +580,19 @@ max_box_px = 120.0
         assert!(cfg.arrow_only_pop, "v1 migration enables arrow_only_pop");
         assert_eq!(cfg.hold_ms, 600, "legacy default hold_ms upgrades to 600 ms");
 
-        // The migrated file on disk now matches behaviour and is v6.
+        // The migrated file on disk now matches behaviour and is v7.
         let on_disk = fs::read_to_string(&path).unwrap();
-        assert!(on_disk.contains("config_version = 6"));
+        assert!(on_disk.contains("config_version = 7"));
         assert!(on_disk.contains("arrow_only_pop = true"));
         assert!(on_disk.contains("grow_ms = 150"));
         assert!(on_disk.contains("hold_ms = 600"));
-        assert!(on_disk.contains("shrink_ms = 280"));
+        assert!(on_disk.contains("shrink_ms = 230"));
         assert!(on_disk.contains("drop_shadow = false"));
-        assert!(on_disk.contains("window_ms = 750"));
+        assert!(on_disk.contains("window_ms = 900"));
         assert!(on_disk.contains("min_velocity = 450.0"));
         assert!(on_disk.contains("min_step_px = 2.0"));
         assert!(on_disk.contains("min_reversals = 3"));
-        assert!(on_disk.contains("max_box_px = 1200.0"));
+        assert!(on_disk.contains("max_box_px = 6000.0"));
         assert_eq!(parse(&on_disk).unwrap(), cfg);
 
         // Loading the migrated file changes nothing further.
@@ -589,9 +617,9 @@ max_box_px = 120.0
         assert_eq!(cfg.sensitivity.min_velocity, 1500.0, "custom speed kept");
         assert_eq!(cfg.sensitivity.min_reversals, 6, "custom reversals kept");
         // Untouched v1 defaults were upgraded.
-        assert_eq!(cfg.sensitivity.window_ms, 750);
+        assert_eq!(cfg.sensitivity.window_ms, 900);
         assert_eq!(cfg.sensitivity.min_step_px, 2.0);
-        assert_eq!(cfg.sensitivity.max_box_px, 1200.0);
+        assert_eq!(cfg.sensitivity.max_box_px, 6000.0);
         let on_disk = fs::read_to_string(&path).unwrap();
         assert!(on_disk.contains("hold_ms = 250"));
         assert!(on_disk.contains("min_velocity = 1500.0"));
@@ -670,7 +698,7 @@ max_box_px = 120.0
         assert_eq!(cfg.sensitivity, Sensitivity::default());
 
         let rendered = render_toml(&cfg);
-        assert!(rendered.contains("config_version = 6"));
+        assert!(rendered.contains("config_version = 7"));
         assert!(rendered.contains("arrow_only_pop = false"));
         assert_eq!(parse(&rendered).unwrap(), cfg);
     }
@@ -708,71 +736,84 @@ max_box_px = 120.0
         assert_eq!(cfg.hold_ms, 325, "custom value kept");
         assert_eq!(fs::read_to_string(&path).unwrap(), v2);
 
-        // v5/v6 files may explicitly choose 100 or 450 (or any value) and keep it.
+        // v5/v6/v7 files may explicitly choose 100 or 450 (or any value) and keep it.
         for explicit in [100u32, 450] {
             let v5 = parse(&format!("config_version = 5\nhold_ms = {explicit}\n")).unwrap();
             assert_eq!(v5.hold_ms, explicit, "explicit {explicit} in v5 is a user value");
             let rendered = render_toml(&v5);
-            assert!(rendered.contains("config_version = 6"));
+            assert!(rendered.contains("config_version = 7"));
             assert!(rendered.contains(&format!("hold_ms = {explicit}")));
             assert_eq!(parse(&rendered).unwrap().hold_ms, explicit);
         }
 
-        assert_eq!(CONFIG_VERSION, 6);
+        assert_eq!(CONFIG_VERSION, 7);
         assert_eq!(DEFAULT_GROW_MS, 150);
         assert_eq!(DEFAULT_HOLD_MS, 600);
-        assert_eq!(DEFAULT_SHRINK_MS, 280);
+        assert_eq!(DEFAULT_SHRINK_MS, 230);
         let fresh = parse(&render_toml(&Config::default())).unwrap();
         assert_eq!(fresh.grow_ms, 150);
         assert_eq!(fresh.hold_ms, 600);
-        assert_eq!(fresh.shrink_ms, 280);
+        assert_eq!(fresh.shrink_ms, 230);
         assert!(!fresh.drop_shadow);
         assert_eq!(fresh.config_version, Some(CONFIG_VERSION));
     }
 
     #[test]
-    fn v5_default_sensitivity_migrates_in_memory_without_clobbering_custom_overrides() {
-        let tmp = TempDir::new("cfg-v5-sens");
+    fn v5_and_v6_default_sensitivity_and_shrink_migrate_in_memory_without_clobbering_custom() {
+        let tmp = TempDir::new("cfg-v6-sens");
         let path = tmp.path().join("config.toml");
-        let untouched_v5 = "\
-config_version = 5
+        let untouched_v6 = "\
+config_version = 6
 max_scale = 3.5
 grow_ms = 150
 hold_ms = 600
 shrink_ms = 280
 [sensitivity]
 window_ms = 750
-min_velocity = 600.0
-min_step_px = 3.0
-min_reversals = 4
+min_velocity = 450.0
+min_step_px = 2.0
+min_reversals = 3
 max_box_px = 1200.0
 ";
-        fs::write(&path, untouched_v5).unwrap();
+        fs::write(&path, untouched_v6).unwrap();
         let (cfg, created) = load_or_create(&path).unwrap();
         assert!(!created);
         assert_eq!(cfg.sensitivity, Sensitivity::default());
+        assert_eq!(cfg.shrink_ms, 230, "untouched v6 shrink_ms 280 -> 230 in memory");
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            untouched_v5,
-            "v5 file must not be rewritten on load"
+            untouched_v6,
+            "v6 file must not be rewritten on load"
         );
 
-        // Custom v5 sensitivity must never be overwritten.
-        let custom_v5 = parse(
-            "config_version = 5\n[sensitivity]\nwindow_ms = 750\nmin_velocity = 700.0\nmin_step_px = 3.0\nmin_reversals = 4\nmax_box_px = 1200.0\n",
+        // Untouched v5 also migrates cleanly to v7 defaults.
+        let untouched_v5 = parse(
+            "config_version = 5\nshrink_ms = 280\n[sensitivity]\nwindow_ms = 750\nmin_velocity = 600.0\nmin_step_px = 3.0\nmin_reversals = 4\nmax_box_px = 1200.0\n",
         )
         .unwrap();
-        assert_eq!(custom_v5.sensitivity.min_velocity, 700.0);
-        assert_eq!(custom_v5.sensitivity.min_reversals, 4);
+        assert_eq!(untouched_v5.sensitivity, Sensitivity::default());
+        assert_eq!(untouched_v5.shrink_ms, 230);
 
-        // Explicit v6 file choosing old 600/3/4 values keeps them verbatim.
-        let explicit_v6 = parse(
-            "config_version = 6\n[sensitivity]\nwindow_ms = 750\nmin_velocity = 600.0\nmin_step_px = 3.0\nmin_reversals = 4\nmax_box_px = 1200.0\n",
+        // Custom v6 overrides must never be overwritten.
+        let custom_v6 = parse(
+            "config_version = 6\nshrink_ms = 320\n[sensitivity]\nwindow_ms = 750\nmin_velocity = 500.0\nmin_step_px = 2.0\nmin_reversals = 3\nmax_box_px = 1800.0\n",
         )
         .unwrap();
-        assert_eq!(explicit_v6.sensitivity.min_velocity, 600.0);
-        assert_eq!(explicit_v6.sensitivity.min_step_px, 3.0);
-        assert_eq!(explicit_v6.sensitivity.min_reversals, 4);
+        assert_eq!(custom_v6.shrink_ms, 320);
+        assert_eq!(custom_v6.sensitivity.min_velocity, 500.0);
+        assert_eq!(custom_v6.sensitivity.max_box_px, 1800.0);
+
+        // Explicit v7 file choosing old 1200/750/280 or 0.0 (disabled box cap) keeps them verbatim.
+        let explicit_v7 = parse(
+            "config_version = 7\nshrink_ms = 280\n[sensitivity]\nwindow_ms = 750\nmin_velocity = 600.0\nmin_step_px = 3.0\nmin_reversals = 4\nmax_box_px = 1200.0\n",
+        )
+        .unwrap();
+        assert_eq!(explicit_v7.shrink_ms, 280);
+        assert_eq!(explicit_v7.sensitivity.window_ms, 750);
+        assert_eq!(explicit_v7.sensitivity.max_box_px, 1200.0);
+
+        let uncapped = parse("config_version = 7\n[sensitivity]\nmax_box_px = 0.0\n").unwrap();
+        assert_eq!(uncapped.sensitivity.max_box_px, 0.0);
     }
 
     #[test]
@@ -787,7 +828,7 @@ max_box_px = 1200.0
         assert_eq!(cfg.max_scale, 3.25);
         assert_eq!(cfg.grow_ms, 150);
         assert_eq!(cfg.hold_ms, 600, "v4 default 100 migrates to 600 in memory");
-        assert_eq!(cfg.shrink_ms, 280);
+        assert_eq!(cfg.shrink_ms, 230);
         assert!(!cfg.drop_shadow);
         assert_eq!(cfg.config_version, Some(CONFIG_VERSION));
         assert_eq!(
