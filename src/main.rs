@@ -304,51 +304,86 @@ fn run() {
                         );
                     }
 
-                    if animator.is_none() && cfg.enabled {
-                        raw_input::drain_into(|d| {
-                            if animator.is_some() || !cfg.enabled {
-                                return;
-                            }
-                            let outcome =
-                                detector.push_detailed(d.dx as f32, d.dy as f32, d.t_ms);
-                            if outcome != PushOutcome::Triggered {
-                                if debug::enabled() {
-                                    let tag = outcome.kind();
-                                    if last_shake_tag != Some(tag)
-                                        || now.saturating_sub(last_shake_log_ms)
-                                            >= SHAKE_REJECT_LOG_INTERVAL_MS
-                                    {
-                                        last_shake_tag = Some(tag);
-                                        last_shake_log_ms = now;
-                                        dlog!(
-                                            "shake: no trigger ({outcome:?}) for dx={} dy={}",
-                                            d.dx,
-                                            d.dy
+                    if cfg.enabled {
+                        if let Some(a) = animator.as_mut() {
+                            // Active pop: refresh hold countdown while shake
+                            // energy persists, and allow smooth mid-shrink
+                            // re-inflation on a short follow-up burst.
+                            raw_input::drain_into(|d| {
+                                a.notify_motion(d.dx as f32, d.dy as f32, d.t_ms);
+                                if a.is_shrinking() {
+                                    if detector.push_reinflate(d.dx as f32, d.dy as f32, d.t_ms) {
+                                        let obs = overlay::observe_active_cursor();
+                                        if !overlay::should_pop_cursor(cfg.arrow_only_pop, obs.kind)
+                                        {
+                                            overlay::log_rejected_cursor("reinflate", &obs);
+                                            detector.reset_all();
+                                            return;
+                                        }
+                                        let report = suppressor.check(
+                                            now,
+                                            &cfg.ignore_apps,
+                                            cfg.suppress_games,
                                         );
+                                        if report.reason.is_some() {
+                                            dlog!("shake: reinflate SUPPRESSED by {:?}", report.reason);
+                                            detector.reset_all();
+                                            return;
+                                        }
+                                        if a.reinflate() {
+                                            dlog!("anim: mid-shrink reinflate triggered");
+                                        }
+                                        detector.reset_all();
                                     }
+                                } else {
+                                    detector.reset();
                                 }
-                                return;
-                            }
-                            last_shake_tag = None;
-                            dlog!(
-                                "shake: TRIGGER on dx={} dy={} t_ms={} (event age vs now: {} ms)",
-                                d.dx,
-                                d.dy,
-                                d.t_ms,
-                                now.saturating_sub(d.t_ms)
-                            );
-                            handle_shake_trigger(
-                                &cfg,
-                                now,
-                                &mut suppressor,
-                                &mut detector,
-                                &mut animator,
-                                &mut last_anim_end_ms,
-                            );
-                        });
+                            });
+                        } else {
+                            raw_input::drain_into(|d| {
+                                if animator.is_some() || !cfg.enabled {
+                                    return;
+                                }
+                                let outcome =
+                                    detector.push_detailed(d.dx as f32, d.dy as f32, d.t_ms);
+                                if outcome != PushOutcome::Triggered {
+                                    if debug::enabled() {
+                                        let tag = outcome.kind();
+                                        if last_shake_tag != Some(tag)
+                                            || now.saturating_sub(last_shake_log_ms)
+                                                >= SHAKE_REJECT_LOG_INTERVAL_MS
+                                        {
+                                            last_shake_tag = Some(tag);
+                                            last_shake_log_ms = now;
+                                            dlog!(
+                                                "shake: no trigger ({outcome:?}) for dx={} dy={}",
+                                                d.dx,
+                                                d.dy
+                                            );
+                                        }
+                                    }
+                                    return;
+                                }
+                                last_shake_tag = None;
+                                dlog!(
+                                    "shake: TRIGGER on dx={} dy={} t_ms={} (event age vs now: {} ms)",
+                                    d.dx,
+                                    d.dy,
+                                    d.t_ms,
+                                    now.saturating_sub(d.t_ms)
+                                );
+                                handle_shake_trigger(
+                                    &cfg,
+                                    now,
+                                    &mut suppressor,
+                                    &mut detector,
+                                    &mut animator,
+                                    &mut last_anim_end_ms,
+                                );
+                            });
+                        }
                     } else {
-                        // Animating or paused: discard deltas so the queue
-                        // never grows and old motion cannot trigger later.
+                        // Paused: discard deltas so the queue never grows.
                         raw_input::clear();
                     }
                 } else {
@@ -372,14 +407,16 @@ fn run() {
                                         obs.reason
                                     );
                                 }
-                                match overlay::Animator::start(cfg.max_scale, cfg.hold_ms, false, now)
-                                {
+                                match overlay::Animator::start(pop_config(&cfg), false, now) {
                                     Ok(a) => {
                                         animator = Some(a);
                                         dlog!("tray: Test Pop started");
                                     }
                                     Err(overlay::StartError::Filtered) => {
                                         // arrow_only_pop=false never filters.
+                                    }
+                                    Err(overlay::StartError::CaptureFailed) => {
+                                        dlog!("tray: Test Pop failed - live cursor bitmap unreadable or empty");
                                     }
                                     Err(overlay::StartError::Io(e)) => {
                                         dlog!(
@@ -486,6 +523,17 @@ fn run() {
     drop(sink);
 }
 
+fn pop_config(cfg: &Config) -> overlay::PopConfig {
+    overlay::PopConfig {
+        max_scale: cfg.max_scale,
+        grow_ms: cfg.grow_ms as f32,
+        hold_ms: cfg.hold_ms as f32,
+        shrink_ms: cfg.shrink_ms as f32,
+        drop_shadow: cfg.drop_shadow,
+        hold_refresh_velocity: (cfg.sensitivity.min_velocity * 0.65).max(250.0),
+    }
+}
+
 /// Consolidated shake-trigger gatekeeper: retrigger guard, strict
 /// `arrow_only_pop` pre-check, cached suppression check, and atomic pop start.
 /// Every skip/failure path fully re-arms the detector via `reset_all()`.
@@ -523,18 +571,26 @@ fn handle_shake_trigger(
         return;
     }
 
-    match overlay::Animator::start(cfg.max_scale, cfg.hold_ms, cfg.arrow_only_pop, now) {
+    match overlay::Animator::start(pop_config(cfg), cfg.arrow_only_pop, now) {
         Ok(a) => {
             *animator = Some(a);
             dlog!(
-                "anim: overlay started at t={now} (max_scale={}, hold_ms={}) - Instant timing, DwmFlush/Instant pacing",
+                "anim: overlay started at t={now} (max_scale={}, grow={}ms hold={}ms shrink={}ms shadow={}) - Instant timing, DwmFlush/Instant pacing",
                 cfg.max_scale,
-                cfg.hold_ms
+                cfg.grow_ms,
+                cfg.hold_ms,
+                cfg.shrink_ms,
+                cfg.drop_shadow
             );
         }
         Err(overlay::StartError::Filtered) => {
             // Cursor transitioned to non-arrow between pre-check and start.
             // Already logged; do not arm the post-animation guard.
+            detector.reset_all();
+        }
+        Err(overlay::StartError::CaptureFailed) => {
+            // Cursor bitmap could not be captured; no hardcoded arrow fallback.
+            dlog!("anim: live cursor capture failed/empty - skipping pop");
             detector.reset_all();
         }
         Err(overlay::StartError::Io(e)) => {
@@ -593,12 +649,15 @@ fn log_config(cfg: &Config) {
     }
     let s = &cfg.sensitivity;
     dlog!(
-        "config: version={:?} enabled={} max_scale={} hold_ms={} arrow_only_pop={} suppress_games={} ignore_apps={:?}",
+        "config: version={:?} enabled={} max_scale={} grow_ms={} hold_ms={} shrink_ms={} arrow_only_pop={} drop_shadow={} suppress_games={} ignore_apps={:?}",
         cfg.config_version,
         cfg.enabled,
         cfg.max_scale,
+        cfg.grow_ms,
         cfg.hold_ms,
+        cfg.shrink_ms,
         cfg.arrow_only_pop,
+        cfg.drop_shadow,
         cfg.suppress_games,
         cfg.ignore_apps
     );

@@ -1,37 +1,41 @@
 ﻿//! Temporary overlay: hide nothing, mutate nothing — draw a scaled copy of
-//! the cursor in a click-through layered window that exists only while the
-//! pop animation runs.
+//! the live active cursor in a click-through layered window that exists only
+//! while the pop animation runs.
 //!
-//! Lifecycle (zero idle allocation):
-//!   `Animator::start()` -> snapshot cursor, create layered window + one DIB
-//!   frame tick (high-res `Instant` elapsed) -> critically damped grow to
-//!       `max_scale`, hold `hold_ms`, critically damped settle back to 1.0x
-//!   dropped when `step()` returns false -> DestroyWindow + DeleteObject/DeleteDC
-//!
-//! Pacing prefers `DwmFlush` (vsync/compositor frame) on the active overlay
-//! and falls back cleanly to an `Instant` deadline loop when DWM composition
-//! is unavailable. Mid-animation monitor/DPI changes trigger a fresh cursor
-//! snapshot and overlay rebuild at the new size.
+//! Design:
+//! * **100% cursor-agnostic:** No hardcoded arrow/vector shapes. Captures and
+//!   scales the live `HCURSOR` from the user's current theme (32bpp alpha,
+//!   24bpp/indexed/zero-alpha AND-mask, or 1bpp AND+XOR monochrome), preferring
+//!   a larger native `.cur` frame when the active theme ships one.
+//! * **Apple-like feel:** 150 ms cubic ease-out grow, 600 ms velocity-aware
+//!   hold (refreshed while shake energy persists), 280 ms calm critically
+//!   damped settle back to 1.0x, and smooth mid-shrink re-inflation starting
+//!   from the current instantaneous scale.
+//! * **Crisp scaling & opt-in shadow:** Premultiplied-alpha Catmull-Rom
+//!   bicubic resampling (clamped to the inner 2x2 neighborhood to prevent
+//!   ringing/halos), area-average downscaling when a native `.cur` frame is
+//!   larger than the target size, and optional alpha-derived drop shadow
+//!   (`drop_shadow = false` by default). Zero per-frame heap allocations.
+//! * **Subpixel-locked hotspot & zero-lag tracking:** Continuous subpixel
+//!   hotspot alignment pinned to live `GetCursorPos()` sampled right before
+//!   `UpdateLayeredWindow` + `DwmFlush`.
 //!
 //! Safety: the real system cursor is never hidden or modified, and no
-//! registry key or `SystemParametersInfoW` setting is touched. If this
-//! process dies at any point, the user's cursor is exactly as Windows drew it.
-//!
-//! The rendering helpers (`render_vector_arrow`, `resize_area`,
-//! `resize_bilinear`, `premultiply`, `scale_at`, cursor-kind policy) are pure
-//! and unit-tested without creating any window.
+//! registry key or `SystemParametersInfoW` setting is written.
 
-use std::ffi::c_void;
-use std::io;
+use std::ffi::{c_void, OsString};
+use std::fs::File;
+use std::io::{self, Read};
 use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::OsStringExt;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, POINT, SIZE,
+    GetLastError, ERROR_CLASS_ALREADY_EXISTS, ERROR_SUCCESS, HWND, POINT, SIZE,
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmFlush, DwmIsCompositionEnabled};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -44,119 +48,74 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorInfo, GetCursorPos, GetIconInfo,
-    LoadCursorW, RegisterClassW, SetWindowPos, ShowWindow, UpdateLayeredWindow, WindowFromPoint,
-    CURSORINFO, CURSOR_SHOWING, CURSOR_SUPPRESSED, HCURSOR, HWND_TOPMOST, ICONINFO, IDC_APPSTARTING,
-    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_UPARROW, IDC_WAIT, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyCursor, DestroyWindow, GetCursorInfo, GetCursorPos,
+    GetIconInfo, LoadCursorW, LoadImageW, RegisterClassW, SetWindowPos, ShowWindow,
+    UpdateLayeredWindow, WindowFromPoint, CURSORINFO, CURSOR_SHOWING, CURSOR_SUPPRESSED, HCURSOR,
+    HWND_TOPMOST, ICONINFO, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM,
+    IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_UPARROW, IDC_WAIT,
+    IMAGE_CURSOR, LR_LOADFROMFILE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
+    ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::dlog;
 
-/// Critically damped grow duration.
-pub const GROW_MS: f32 = 150.0;
-/// Critically damped settle (shrink) duration. Short enough that stopping a
-/// shake snaps back to 1.0x promptly with no lingering tail, while the ζ = 1.0
-/// ease still starts and lands with zero velocity (no snap, no overshoot).
-pub const SHRINK_MS: f32 = 110.0;
+/// Default cubic ease-out grow duration (ms).
+pub const DEFAULT_GROW_MS: f32 = 150.0;
+/// Default velocity-aware hold duration (ms) once shake energy subsides.
+pub const DEFAULT_HOLD_MS: f32 = 600.0;
+/// Default calm critically damped settle (shrink) duration (ms).
+pub const DEFAULT_SHRINK_MS: f32 = 280.0;
+/// Decay rate of the critically damped (ζ = 1.0) shrink spring over `[0, 1]`.
+const SHRINK_SPRING_OMEGA: f32 = 6.0;
 /// Fallback pacing interval when DWM composition / `DwmFlush` is unavailable.
 pub const FALLBACK_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
+/// Default shadow opacity when `drop_shadow = true`.
+const DEFAULT_SHADOW_OPACITY: f32 = 0.34;
+/// Maximum bytes read from a `.cur` file header when probing multi-frame packs.
+const MAX_CUR_HEADER_BYTES: u64 = 4096;
+
 // ---------------------------------------------------------------------------
-// Cursor snapshot model
+// Cursor snapshot model (100% cursor-agnostic)
 // ---------------------------------------------------------------------------
 
-/// A cursor image ready to be scaled.
+/// Premultiplied 32-bit BGRA snapshot of a live system cursor.
 #[derive(Debug, Clone, PartialEq)]
-pub enum CursorImage {
-    /// Snapshot of a system cursor: premultiplied 32-bit BGRA, top-down.
-    Bitmap {
-        width: u32,
-        height: u32,
-        hotspot_x: i32,
-        hotspot_y: i32,
-        pixels: Vec<u32>,
-    },
-    /// Crisp vector arrow used only as the fallback when the cursor bitmap
-    /// cannot be read, is empty (fully transparent), or has an unsupported
-    /// format.
-    VectorArrow {
-        base_w: u32,
-        base_h: u32,
-        hotspot_x: i32,
-        hotspot_y: i32,
-    },
+pub struct CursorImage {
+    pub width: u32,
+    pub height: u32,
+    pub hotspot_x: i32,
+    pub hotspot_y: i32,
+    pub pixels: Vec<u32>,
 }
 
 impl CursorImage {
-    /// True when a bitmap snapshot has no visible pixels (every pixel fully
-    /// transparent). Such a snapshot is treated as a failed capture so the
-    /// caller can show the vector arrow instead of an invisible overlay.
+    /// True when the snapshot has no visible pixels (every pixel fully transparent).
     pub fn is_empty(&self) -> bool {
-        match self {
-            CursorImage::Bitmap { pixels, .. } => pixels.iter().all(|&p| p == 0),
-            CursorImage::VectorArrow { .. } => false,
-        }
+        self.pixels.iter().all(|&p| p == 0)
     }
 
-    /// Logical size of the cursor at 1.0x.
     pub fn base_size(&self) -> (u32, u32) {
-        match self {
-            CursorImage::Bitmap { width, height, .. } => (*width, *height),
-            CursorImage::VectorArrow { base_w, base_h, .. } => (*base_w, *base_h),
-        }
+        (self.width, self.height)
     }
 
     pub fn hotspot(&self) -> (i32, i32) {
-        match self {
-            CursorImage::Bitmap {
-                hotspot_x,
-                hotspot_y,
-                ..
-            } => (*hotspot_x, *hotspot_y),
-            CursorImage::VectorArrow {
-                hotspot_x,
-                hotspot_y,
-                ..
-            } => (*hotspot_x, *hotspot_y),
-        }
-    }
-
-    /// The clean fallback: a high-res white arrow with a dark outline.
-    pub fn fallback_arrow() -> Self {
-        CursorImage::vector_arrow(32, 32)
-    }
-
-    pub fn vector_arrow(base_w: u32, base_h: u32) -> Self {
-        let base_w = base_w.max(1);
-        let base_h = base_h.max(1);
-        CursorImage::VectorArrow {
-            base_w,
-            base_h,
-            hotspot_x: (base_w as f32 * ARROW_TIP.0 / ARROW_UNITS).round() as i32,
-            hotspot_y: (base_h as f32 * ARROW_TIP.1 / ARROW_UNITS).round() as i32,
-        }
+        (self.hotspot_x, self.hotspot_y)
     }
 }
 
-/// Identity of the cursor currently shown by Windows, used by
-/// `arrow_only_pop` to suppress pops on link hands, text I-beams and every
-/// other non-arrow cursor (wait, appstarting, resize, crosshair, custom app
-/// cursors, ...).
+/// Identity of the cursor currently shown by Windows, used by `arrow_only_pop`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorKind {
     Arrow,
     Hand,
     IBeam,
-    /// Any other visible non-arrow cursor (wait, appstarting, resize,
-    /// crosshair, custom app cursor, ...).
     Other,
-    /// No visible cursor (`GetCursorInfo` failed, hidden, or null handle).
     Unavailable,
 }
 
@@ -166,16 +125,13 @@ impl CursorKind {
     }
 }
 
-/// Pure `arrow_only_pop` policy: when enabled, only a visible arrow cursor
-/// may pop. Every non-arrow kind (hand, I-beam, wait, appstarting,
-/// resize/crosshair, custom, hidden) is skipped.
+/// Pure `arrow_only_pop` policy: when enabled, only a visible arrow cursor may pop.
 pub fn should_pop_cursor(arrow_only_pop: bool, kind: CursorKind) -> bool {
     !arrow_only_pop || kind.is_arrow()
 }
 
-/// Pure handle classification against the current scheme's arrow, hand and
-/// I-beam handles (`LoadCursorW(NULL, IDC_*)`). Everything else active is
-/// treated as a non-arrow cursor.
+/// Pure handle classification against the current scheme's arrow, hand, and
+/// I-beam handles (`LoadCursorW(NULL, IDC_*)`).
 pub fn classify_cursor_handle(
     hcursor: HCURSOR,
     arrow: HCURSOR,
@@ -207,15 +163,12 @@ pub struct CursorObservation {
     raw_hcursor: HCURSOR,
 }
 
-/// True when a `CURSORINFO` handle/flag pair represents a visible, unsuppressed cursor.
 #[inline]
 fn is_cursor_visible(hcursor: HCURSOR, flags: u32) -> bool {
     !hcursor.is_null() && (flags & CURSOR_SHOWING) != 0 && (flags & CURSOR_SUPPRESSED) == 0
 }
 
-/// Classify a non-arrow handle into a static diagnostic reason string (zero
-/// heap allocation). Standard non-arrow `LoadCursorW` handles are only probed
-/// when `kind == CursorKind::Other`.
+/// Classify a non-arrow handle into a static diagnostic reason string (zero alloc).
 unsafe fn classify_non_arrow_reason(hcursor: HCURSOR, kind: CursorKind) -> &'static str {
     match kind {
         CursorKind::Arrow => "arrow",
@@ -249,8 +202,7 @@ unsafe fn classify_non_arrow_reason(hcursor: HCURSOR, kind: CursorKind) -> &'sta
     }
 }
 
-/// Observe and classify the active system cursor in a single `GetCursorInfo`
-/// call without mutating any cursor state.
+/// Observe and classify the active system cursor in a single `GetCursorInfo` call.
 pub fn observe_active_cursor() -> CursorObservation {
     unsafe {
         let mut ci: CURSORINFO = zeroed();
@@ -291,8 +243,7 @@ pub fn observe_active_cursor() -> CursorObservation {
     }
 }
 
-/// Emit a single-line `--debug` log entry for a rejected cursor handle with
-/// zero heap allocation.
+/// Emit a single-line `--debug` log entry for a rejected cursor handle (zero alloc).
 pub fn log_rejected_cursor(stage: &str, obs: &CursorObservation) {
     dlog!(
         "cursor: rejected at {stage} class={:?} reason={} hCursor=0x{:X} flags=0x{:X}",
@@ -303,74 +254,9 @@ pub fn log_rejected_cursor(stage: &str, obs: &CursorObservation) {
     );
 }
 
-/// Resolve an active cursor handle into a `CursorImage` using a single
-/// `GetIconInfo` call (RAII-guarded).
-///
-/// Order of preference:
-/// 1. Real bitmap snapshot of `hcursor` (`GetIconInfo` + `GetDIBits`, 32-bit
-///    premultiplied BGRA using the alpha channel or AND mask).
-/// 2. Vector arrow sized to the cursor's reported dimensions, when the
-///    bitmap is unreadable, unsupported (e.g. monochrome) or empty.
-/// 3. Default 32x32 vector arrow.
-unsafe fn cursor_image_from_handle(hcursor: HCURSOR) -> CursorImage {
-    if hcursor.is_null() {
-        dlog!("cursor: null hCursor -> fallback vector arrow 32x32");
-        return CursorImage::fallback_arrow();
-    }
-    let mut ii: ICONINFO = zeroed();
-    if GetIconInfo(hcursor, &mut ii) == 0 {
-        dlog!(
-            "cursor: GetIconInfo(0x{:X}) failed: {} -> fallback vector arrow 32x32",
-            hcursor as usize,
-            io::Error::last_os_error()
-        );
-        return CursorImage::fallback_arrow();
-    }
-    let _guard = IconBitmaps {
-        color: ii.hbmColor,
-        mask: ii.hbmMask,
-    };
-    match snapshot_icon_info(&ii) {
-        Some(img) if !img.is_empty() => {
-            let (bw, bh) = img.base_size();
-            let (hx, hy) = img.hotspot();
-            dlog!(
-                "cursor: active cursor hCursor=0x{:X} -> bitmap {bw}x{bh} hotspot=({hx},{hy})",
-                hcursor as usize
-            );
-            img
-        }
-        Some(_) => {
-            dlog!(
-                "cursor: snapshot of hCursor=0x{:X} is empty (fully transparent) -> vector arrow fallback",
-                hcursor as usize
-            );
-            fallback_from_icon_info(&ii)
-        }
-        None => {
-            dlog!(
-                "cursor: snapshot of hCursor=0x{:X} failed/unsupported -> vector arrow fallback",
-                hcursor as usize
-            );
-            fallback_from_icon_info(&ii)
-        }
-    }
-}
-
-/// Vector-arrow fallback sized from an already-queried `ICONINFO` (handles
-/// monochrome double-height `hbmMask` when `hbmColor` is null).
-unsafe fn fallback_from_icon_info(ii: &ICONINFO) -> CursorImage {
-    let dims = bitmap_dims(ii.hbmColor).or_else(|| {
-        bitmap_dims(ii.hbmMask).map(|(w, h)| (w, (h / 2).max(1)))
-    });
-    match dims {
-        Some((w, h)) => {
-            dlog!("cursor: fallback vector arrow sized to {w}x{h}");
-            CursorImage::vector_arrow(w, h)
-        }
-        None => CursorImage::fallback_arrow(),
-    }
-}
+// ---------------------------------------------------------------------------
+// RAII wrappers for GDI / cursor handles
+// ---------------------------------------------------------------------------
 
 struct ScreenDc(HDC);
 
@@ -411,56 +297,170 @@ impl Drop for IconBitmaps {
     }
 }
 
-unsafe fn bitmap_dims(hbm: HBITMAP) -> Option<(u32, u32)> {
-    if hbm.is_null() {
-        return None;
+struct OwnedCursor(HCURSOR);
+
+impl Drop for OwnedCursor {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_null() {
+                DestroyCursor(self.0);
+            }
+        }
     }
-    let mut bm: BITMAP = zeroed();
-    if GetObjectW(
-        hbm as HGDIOBJ,
-        size_of::<BITMAP>() as i32,
-        &mut bm as *mut BITMAP as *mut c_void,
-    ) == 0
-    {
-        return None;
-    }
-    if bm.bmWidth <= 0 || bm.bmHeight <= 0 || bm.bmWidth > 512 || bm.bmHeight > 512 {
-        return None;
-    }
-    Some((bm.bmWidth as u32, bm.bmHeight as u32))
 }
 
-/// Convert a cursor's `hbmColor` / `hbmMask` pair into premultiplied BGRA.
-/// Returns `None` for monochrome cursors and any format we cannot read
-/// safely; the caller then uses the vector arrow fallback.
-#[cfg(test)]
-unsafe fn snapshot_cursor(hcursor: HCURSOR) -> Option<CursorImage> {
+// ---------------------------------------------------------------------------
+// Cursor bitmap capture (color, AND-mask, monochrome + native hi-res .cur)
+// ---------------------------------------------------------------------------
+
+/// Capture the active cursor handle directly into a premultiplied-BGRA
+/// [`CursorImage`]. Returns `None` if unreadable or completely transparent.
+unsafe fn cursor_image_from_handle(hcursor: HCURSOR) -> Option<CursorImage> {
+    if hcursor.is_null() {
+        dlog!("cursor: null hCursor -> capture failed");
+        return None;
+    }
     let mut ii: ICONINFO = zeroed();
     if GetIconInfo(hcursor, &mut ii) == 0 {
         dlog!(
-            "cursor: GetIconInfo failed: {}",
+            "cursor: GetIconInfo(0x{:X}) failed: {}",
+            hcursor as usize,
             io::Error::last_os_error()
         );
         return None;
     }
-    // GetIconInfo returns copies of the cursor bitmaps; free them on return.
     let _guard = IconBitmaps {
         color: ii.hbmColor,
         mask: ii.hbmMask,
     };
-    snapshot_icon_info(&ii)
+    let img = snapshot_icon_info(&ii)?;
+    if img.is_empty() {
+        dlog!(
+            "cursor: snapshot of hCursor=0x{:X} is empty (fully transparent)",
+            hcursor as usize
+        );
+        return None;
+    }
+    dlog!(
+        "cursor: captured hCursor=0x{:X} -> {}x{} hotspot=({},{})",
+        hcursor as usize,
+        img.width,
+        img.height,
+        img.hotspot_x,
+        img.hotspot_y
+    );
+    Some(img)
 }
 
-/// Extract a bitmap snapshot from `ICONINFO`-owned GDI bitmaps. The caller
-/// retains ownership of the handles in `ii`; this only reads them. Shared by
-/// [`snapshot_cursor`] and by tests that build color/mask DIB pairs directly
-/// (including 24bpp and zero-alpha cursors whose transparency comes from the
-/// AND mask).
+/// Pure selector for a multi-frame `.cur` directory header: returns the best
+/// square frame strictly larger than `orig_w` (capped at `<= 256`), preferring
+/// the smallest frame `>= desired_w`, or the largest available frame `> orig_w`.
+fn pick_best_cur_frame(bytes: &[u8], orig_w: u32, desired_w: u32) -> Option<(u32, u32)> {
+    if bytes.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let kind = u16::from_le_bytes([bytes[2], bytes[3]]);
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    if reserved != 0 || kind != 2 || count == 0 {
+        return None;
+    }
+    let dir_end = 6usize.checked_add(count.checked_mul(16)?)?;
+    if bytes.len() < dir_end {
+        return None;
+    }
+    let mut best_ge: Option<u32> = None;
+    let mut best_lt: Option<u32> = None;
+    for i in 0..count {
+        let e = &bytes[6 + i * 16..6 + (i + 1) * 16];
+        let w = if e[0] == 0 { 256 } else { e[0] as u32 };
+        let h = if e[1] == 0 { 256 } else { e[1] as u32 };
+        if w != h || w <= orig_w || w > 256 {
+            continue;
+        }
+        if w >= desired_w {
+            best_ge = Some(best_ge.map_or(w, |cur| cur.min(w)));
+        } else {
+            best_lt = Some(best_lt.map_or(w, |cur| cur.max(w)));
+        }
+    }
+    best_ge.or(best_lt).map(|s| (s, s))
+}
+
+/// Read-only lookup of the active scheme's arrow `.cur` file path from HKCU.
+fn active_arrow_cur_path() -> Option<String> {
+    let mut buf = [0u16; 520];
+    let mut size = (buf.len() * size_of::<u16>()) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Control Panel\\Cursors"),
+            w!("Arrow"),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr() as *mut c_void,
+            &mut size,
+        )
+    };
+    if status != ERROR_SUCCESS || size < size_of::<u16>() as u32 {
+        return None;
+    }
+    let u16_len = (size as usize / 2).min(buf.len());
+    let end = buf[..u16_len]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(u16_len);
+    if end == 0 {
+        return None;
+    }
+    Some(OsString::from_wide(&buf[..end]).to_string_lossy().into_owned())
+}
+
+/// If the live arrow cursor comes from a multi-frame `.cur` file with a
+/// strictly larger native frame than `orig_w`, load and snapshot that native
+/// frame (zero GDI pre-blur, read-only).
+unsafe fn try_capture_hires_arrow(
+    hcursor: HCURSOR,
+    orig_w: u32,
+    desired_w: u32,
+) -> Option<CursorImage> {
+    if desired_w <= orig_w || hcursor != LoadCursorW(null_mut(), IDC_ARROW) {
+        return None;
+    }
+    let path = active_arrow_cur_path()?;
+    let file = File::open(&path).ok()?;
+    let mut header = Vec::new();
+    file.take(MAX_CUR_HEADER_BYTES).read_to_end(&mut header).ok()?;
+    let (bw, bh) = pick_best_cur_frame(&header, orig_w, desired_w)?;
+
+    let wide_path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = LoadImageW(
+        null_mut(),
+        wide_path.as_ptr(),
+        IMAGE_CURSOR,
+        bw as i32,
+        bh as i32,
+        LR_LOADFROMFILE,
+    ) as HCURSOR;
+    if handle.is_null() {
+        return None;
+    }
+    let owned = OwnedCursor(handle);
+    let img = cursor_image_from_handle(owned.0)?;
+    dlog!(
+        "cursor: upgraded IDC_ARROW to native .cur frame {}x{} (from {orig_w}px, desired {desired_w}px)",
+        img.width,
+        img.height
+    );
+    Some(img)
+}
+
+/// Extract a bitmap snapshot from `ICONINFO`-owned GDI bitmaps. Supports color
+/// (32bpp alpha, 24bpp/indexed/zero-alpha AND-mask) and 1bpp monochrome
+/// (AND+XOR) cursors natively.
 unsafe fn snapshot_icon_info(ii: &ICONINFO) -> Option<CursorImage> {
     if ii.hbmColor.is_null() {
-        // Monochrome cursor (no color bitmap): use the fallback.
-        dlog!("cursor: monochrome cursor (hbmColor is null)");
-        return None;
+        return snapshot_monochrome_icon_info(ii);
     }
 
     let mut bm: BITMAP = zeroed();
@@ -477,12 +477,11 @@ unsafe fn snapshot_icon_info(ii: &ICONINFO) -> Option<CursorImage> {
         return None;
     }
     let (w, h, bpp) = (bm.bmWidth, bm.bmHeight, bm.bmBitsPixel);
-    if w <= 0 || h <= 0 || w > 512 || h > 512 || (bpp != 32 && bpp != 24) {
+    if w <= 0 || h <= 0 || w > 512 || h > 512 || bpp == 0 {
         dlog!("cursor: unsupported cursor bitmap {w}x{h} bpp={bpp}");
         return None;
     }
     let (w, h) = (w as u32, h as u32);
-
     let hdc = match ScreenDc::acquire() {
         Ok(dc) => dc,
         Err(err) => {
@@ -493,21 +492,88 @@ unsafe fn snapshot_icon_info(ii: &ICONINFO) -> Option<CursorImage> {
     extract_cursor_pixels(hdc.0, ii, w, h, bpp)
 }
 
-/// True when the color bitmap carries a usable alpha channel. Windows treats
-/// a 32bpp cursor as alpha-blended only when at least one alpha byte is
-/// non-zero; an all-zero alpha byte means the 1bpp AND mask supplies
-/// transparency (as it does for 24bpp cursors).
+unsafe fn snapshot_monochrome_icon_info(ii: &ICONINFO) -> Option<CursorImage> {
+    if ii.hbmMask.is_null() {
+        return None;
+    }
+    let mut bm: BITMAP = zeroed();
+    if GetObjectW(
+        ii.hbmMask as HGDIOBJ,
+        size_of::<BITMAP>() as i32,
+        &mut bm as *mut BITMAP as *mut c_void,
+    ) == 0
+    {
+        dlog!(
+            "cursor: GetObjectW(hbmMask) failed: {}",
+            io::Error::last_os_error()
+        );
+        return None;
+    }
+    let (w, raw_h) = (bm.bmWidth, bm.bmHeight);
+    if w <= 0 || raw_h < 2 || raw_h % 2 != 0 || w > 512 || raw_h > 1024 {
+        dlog!("cursor: unsupported monochrome mask {w}x{raw_h}");
+        return None;
+    }
+    let (w, h) = (w as u32, (raw_h / 2) as u32);
+    let hdc = match ScreenDc::acquire() {
+        Ok(dc) => dc,
+        Err(err) => {
+            dlog!("cursor: GetDC(NULL) failed: {err}");
+            return None;
+        }
+    };
+    let full = read_and_mask(hdc.0, ii.hbmMask, w, h * 2)?;
+    let count = (w * h) as usize;
+    build_monochrome_cursor_bitmap(
+        w,
+        h,
+        ii.xHotspot as i32,
+        ii.yHotspot as i32,
+        &full[..count],
+        &full[count..],
+    )
+}
+
+/// Pure conversion of a 1bpp monochrome cursor (AND + XOR masks) to
+/// premultiplied BGRA. Inverted pixels (`AND=1, XOR=1`) render as opaque white
+/// on layered windows where screen XOR blending is unavailable.
+fn build_monochrome_cursor_bitmap(
+    w: u32,
+    h: u32,
+    hotspot_x: i32,
+    hotspot_y: i32,
+    and_mask: &[bool],
+    xor_mask: &[bool],
+) -> Option<CursorImage> {
+    let count = (w as usize).checked_mul(h as usize)?;
+    if w == 0 || h == 0 || and_mask.len() < count || xor_mask.len() < count {
+        return None;
+    }
+    let pixels: Vec<u32> = and_mask[..count]
+        .iter()
+        .zip(xor_mask[..count].iter())
+        .map(|(&and_bit, &xor_bit)| match (and_bit, xor_bit) {
+            (false, false) => 0xFF00_0000,
+            (false, true) => 0xFFFF_FFFF,
+            (true, false) => 0x0000_0000,
+            (true, true) => 0xFFFF_FFFF,
+        })
+        .collect();
+    Some(CursorImage {
+        width: w,
+        height: h,
+        hotspot_x,
+        hotspot_y,
+        pixels,
+    })
+}
+
+/// Windows treats a 32bpp cursor as alpha-blended only when at least one alpha
+/// byte is non-zero; otherwise the 1bpp AND mask supplies transparency.
 fn uses_alpha_channel(src_bpp: u16, raw: &[u32]) -> bool {
     src_bpp == 32 && raw.iter().any(|&p| (p >> 24) != 0)
 }
 
-/// Pure conversion of a cursor's color bitmap (+ optional AND mask) into a
-/// premultiplied BGRA [`CursorImage::Bitmap`].
-///
-/// `raw` is top-down `0xAARRGGBB` pixels as produced by `GetDIBits` into a
-/// 32bpp top-down DIB; `mask` is the 1bpp AND mask (`true` = transparent)
-/// required when [`uses_alpha_channel`] is false. Returns `None` on size
-/// mismatch or when mask-based transparency is needed but no mask is given.
 fn build_cursor_bitmap(
     w: u32,
     h: u32,
@@ -540,7 +606,7 @@ fn build_cursor_bitmap(
             })
             .collect()
     };
-    Some(CursorImage::Bitmap {
+    Some(CursorImage {
         width: w,
         height: h,
         hotspot_x,
@@ -573,8 +639,6 @@ unsafe fn extract_cursor_pixels(
         return None;
     }
 
-    // Windows rule: a 32bpp cursor with any non-zero alpha byte uses that
-    // alpha channel; otherwise the AND mask supplies transparency.
     let has_alpha = uses_alpha_channel(src_bpp, &raw);
     let transparent = if has_alpha {
         None
@@ -617,7 +681,6 @@ fn dib_info_1bpp(w: u32, h: u32) -> BitmapInfo1bpp {
     }
 }
 
-/// Read a 1bpp monochrome AND mask as one `true` (transparent) flag per pixel.
 unsafe fn read_and_mask(hdc: HDC, hbm_mask: HBITMAP, w: u32, h: u32) -> Option<Vec<bool>> {
     if hbm_mask.is_null() {
         return None;
@@ -667,8 +730,6 @@ fn dib_info(w: u32, h: u32, bit_count: u16) -> BITMAPINFO {
     bmi
 }
 
-/// 0xAARRGGBB (opaque-alpha form) -> premultiplied 0xAARRGGBB with channels
-/// multiplied by alpha (stored as BGRA in little-endian memory).
 #[inline]
 pub fn premultiply(argb: u32) -> u32 {
     let a = argb >> 24;
@@ -685,7 +746,7 @@ pub fn premultiply(argb: u32) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Pure image math: resizing premultiplied BGRA
+// Premultiplied-alpha clamped bicubic + area-average resamplers (zero alloc)
 // ---------------------------------------------------------------------------
 
 #[inline]
@@ -700,127 +761,217 @@ fn channels(p: u32) -> [f32; 4] {
 
 #[inline]
 fn pack(a: f32, r: f32, g: f32, b: f32) -> u32 {
-    let c = |v: f32| v.round().clamp(0.0, 255.0) as u32;
-    (c(a) << 24) | (c(r) << 16) | (c(g) << 8) | c(b)
+    let a_c = a.round().clamp(0.0, 255.0) as u32;
+    let r_c = (r.round().clamp(0.0, 255.0) as u32).min(a_c);
+    let g_c = (g.round().clamp(0.0, 255.0) as u32).min(a_c);
+    let b_c = (b.round().clamp(0.0, 255.0) as u32).min(a_c);
+    (a_c << 24) | (r_c << 16) | (g_c << 8) | b_c
 }
 
-/// Bilinear resample of premultiplied pixels directly into `dst` (with row
-/// stride `dst_stride` >= `dw`). Zero heap allocations per frame.
-fn resize_bilinear_into(
+/// Catmull-Rom cubic interpolation weights for fractional offset `t ∈ [0, 1]`.
+#[inline]
+fn catmull_rom_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3,
+    ]
+}
+
+/// Premultiplied-alpha Catmull-Rom bicubic resample clamped to the inner 2x2
+/// neighborhood bounds to prevent ringing/halos, writing directly into `dst`
+/// at `(dst_off_x, dst_off_y)` with stride `dst_stride`. Zero heap allocs.
+#[allow(clippy::too_many_arguments)]
+fn resize_bicubic_into(
     src: &[u32],
     sw: u32,
     sh: u32,
     dst: &mut [u32],
     dst_stride: u32,
+    dst_off_x: u32,
+    dst_off_y: u32,
     dw: u32,
     dh: u32,
+    eff_scale_x: f32,
+    eff_scale_y: f32,
+    sub_x: f32,
+    sub_y: f32,
 ) {
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || dst_stride < dw {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || eff_scale_x <= 0.0 || eff_scale_y <= 0.0 {
         return;
     }
-    let dst_stride_usize = dst_stride as usize;
-    let dw_usize = dw as usize;
-    let dh_usize = dh as usize;
-    if dst.len() < (dh_usize - 1) * dst_stride_usize + dw_usize {
+    let stride = dst_stride as usize;
+    let max_x = dst_off_x as usize + dw as usize;
+    let max_y = dst_off_y as usize + dh as usize;
+    if max_x > stride || dst.len() < (max_y - 1) * stride + max_x {
         return;
     }
-    if sw == dw && sh == dh && src.len() >= dw_usize * dh_usize {
-        for y in 0..dh_usize {
-            let s_off = y * dw_usize;
-            let d_off = y * dst_stride_usize;
-            dst[d_off..d_off + dw_usize].copy_from_slice(&src[s_off..s_off + dw_usize]);
+
+    let sw_i = sw as i32;
+    let sh_i = sh as i32;
+    let sw_f = sw as f32;
+    let sh_f = sh as f32;
+    let inv_sx = 1.0 / eff_scale_x;
+    let inv_sy = 1.0 / eff_scale_y;
+
+    // Fast exact 1:1 copy when no scaling or subpixel shift is active.
+    if sw == dw
+        && sh == dh
+        && (eff_scale_x - 1.0).abs() < 1e-4
+        && (eff_scale_y - 1.0).abs() < 1e-4
+        && sub_x.abs() < 1e-4
+        && sub_y.abs() < 1e-4
+        && src.len() >= (sw * sh) as usize
+    {
+        for y in 0..dh as usize {
+            let s_off = y * sw as usize;
+            let d_off = (dst_off_y as usize + y) * stride + dst_off_x as usize;
+            dst[d_off..d_off + dw as usize].copy_from_slice(&src[s_off..s_off + dw as usize]);
         }
         return;
     }
 
-    let x_ratio = sw as f32 / dw as f32;
-    let y_ratio = sh as f32 / dh as f32;
-    let max_x = (sw - 1) as f32;
-    let max_y = (sh - 1) as f32;
-
     for y in 0..dh {
-        let fy = ((y as f32 + 0.5) * y_ratio - 0.5).clamp(0.0, max_y);
-        let y0 = fy.floor() as u32;
-        let y1 = (y0 + 1).min(sh - 1);
-        let wy = fy - y0 as f32;
-        let row_off = y as usize * dst_stride_usize;
+        let uy = y as f32 - sub_y;
+        let fy = (uy + 0.5) * inv_sy - 0.5;
+        let row_off = (dst_off_y + y) as usize * stride + dst_off_x as usize;
+        if fy < -0.5 || fy > sh_f - 0.5 {
+            dst[row_off..row_off + dw as usize].fill(0);
+            continue;
+        }
+        let iy = fy.floor() as i32;
+        let wy = catmull_rom_weights(fy - iy as f32);
+        let ys = [
+            (iy - 1).clamp(0, sh_i - 1) as usize,
+            iy.clamp(0, sh_i - 1) as usize,
+            (iy + 1).clamp(0, sh_i - 1) as usize,
+            (iy + 2).clamp(0, sh_i - 1) as usize,
+        ];
+
         for x in 0..dw {
-            let fx = ((x as f32 + 0.5) * x_ratio - 0.5).clamp(0.0, max_x);
-            let x0 = fx.floor() as u32;
-            let x1 = (x0 + 1).min(sw - 1);
-            let wx = fx - x0 as f32;
-
-            let p00 = channels(src[(y0 * sw + x0) as usize]);
-            let p10 = channels(src[(y0 * sw + x1) as usize]);
-            let p01 = channels(src[(y1 * sw + x0) as usize]);
-            let p11 = channels(src[(y1 * sw + x1) as usize]);
-
-            let w00 = (1.0 - wx) * (1.0 - wy);
-            let w10 = wx * (1.0 - wy);
-            let w01 = (1.0 - wx) * wy;
-            let w11 = wx * wy;
-
-            let mut c = [0f32; 4];
-            for k in 0..4 {
-                c[k] = p00[k] * w00 + p10[k] * w10 + p01[k] * w01 + p11[k] * w11;
+            let ux = x as f32 - sub_x;
+            let fx = (ux + 0.5) * inv_sx - 0.5;
+            if fx < -0.5 || fx > sw_f - 0.5 {
+                dst[row_off + x as usize] = 0;
+                continue;
             }
-            dst[row_off + x as usize] = pack(c[0], c[1], c[2], c[3]);
+            let ix = fx.floor() as i32;
+            let wx = catmull_rom_weights(fx - ix as f32);
+            let xs = [
+                (ix - 1).clamp(0, sw_i - 1) as usize,
+                ix.clamp(0, sw_i - 1) as usize,
+                (ix + 1).clamp(0, sw_i - 1) as usize,
+                (ix + 2).clamp(0, sw_i - 1) as usize,
+            ];
+
+            let mut acc = [0.0f32; 4];
+            let mut min_c = [255.0f32; 4];
+            let mut max_c = [0.0f32; 4];
+            for (rj, &sy) in ys.iter().enumerate() {
+                let wy_r = wy[rj];
+                let s_row = sy * sw as usize;
+                let mut row_acc = [0.0f32; 4];
+                for (cj, &sx) in xs.iter().enumerate() {
+                    let c = channels(src[s_row + sx]);
+                    let w = wx[cj];
+                    for k in 0..4 {
+                        row_acc[k] += c[k] * w;
+                    }
+                    if (rj == 1 || rj == 2) && (cj == 1 || cj == 2) {
+                        for k in 0..4 {
+                            min_c[k] = min_c[k].min(c[k]);
+                            max_c[k] = max_c[k].max(c[k]);
+                        }
+                    }
+                }
+                for k in 0..4 {
+                    acc[k] += row_acc[k] * wy_r;
+                }
+            }
+            // Clamp overshoot to the inner 2x2 neighborhood to eliminate ringing/halos.
+            for k in 0..4 {
+                acc[k] = acc[k].clamp(min_c[k], max_c[k]);
+            }
+            dst[row_off + x as usize] = pack(acc[0], acc[1], acc[2], acc[3]);
         }
     }
 }
 
-/// Bilinear resample returning an owned buffer (used by pure tests).
 #[cfg(test)]
-fn resize_bilinear(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
+fn resize_bicubic(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
     let mut out = vec![0u32; (dw * dh) as usize];
-    resize_bilinear_into(src, sw, sh, &mut out, dw, dw, dh);
+    resize_bicubic_into(
+        src,
+        sw,
+        sh,
+        &mut out,
+        dw,
+        0,
+        0,
+        dw,
+        dh,
+        dw as f32 / sw.max(1) as f32,
+        dh as f32 / sh.max(1) as f32,
+        0.0,
+        0.0,
+    );
     out
 }
 
-/// Area-average (box) downscale of premultiplied pixels directly into `dst`
-/// (with row stride `dst_stride` >= `dw`). Zero heap allocations per frame.
+/// Area-average downscale of premultiplied pixels directly into `dst` (used
+/// when a native high-res `.cur` frame is larger than the target size).
+#[allow(clippy::too_many_arguments)]
 fn resize_area_into(
     src: &[u32],
     sw: u32,
     sh: u32,
     dst: &mut [u32],
     dst_stride: u32,
+    dst_off_x: u32,
+    dst_off_y: u32,
     dw: u32,
     dh: u32,
+    eff_scale_x: f32,
+    eff_scale_y: f32,
+    sub_x: f32,
+    sub_y: f32,
 ) {
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || dst_stride < dw {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || eff_scale_x <= 0.0 || eff_scale_y <= 0.0 {
         return;
     }
-    let dst_stride_usize = dst_stride as usize;
-    let dw_usize = dw as usize;
-    let dh_usize = dh as usize;
-    if dst.len() < (dh_usize - 1) * dst_stride_usize + dw_usize {
+    let stride = dst_stride as usize;
+    let max_x = dst_off_x as usize + dw as usize;
+    let max_y = dst_off_y as usize + dh as usize;
+    if max_x > stride || dst.len() < (max_y - 1) * stride + max_x {
         return;
     }
-    if sw == dw && sh == dh && src.len() >= dw_usize * dh_usize {
-        for y in 0..dh_usize {
-            let s_off = y * dw_usize;
-            let d_off = y * dst_stride_usize;
-            dst[d_off..d_off + dw_usize].copy_from_slice(&src[s_off..s_off + dw_usize]);
-        }
-        return;
-    }
-
-    let x_ratio = sw as f32 / dw as f32;
-    let y_ratio = sh as f32 / dh as f32;
+    let x_ratio = 1.0 / eff_scale_x;
+    let y_ratio = 1.0 / eff_scale_y;
+    let sw_f = sw as f32;
+    let sh_f = sh as f32;
 
     for y in 0..dh {
-        let sy0 = y as f32 * y_ratio;
-        let sy1 = (y + 1) as f32 * y_ratio;
+        let sy0 = ((y as f32 - sub_y) * y_ratio).max(0.0);
+        let sy1 = ((y as f32 + 1.0 - sub_y) * y_ratio).min(sh_f);
+        let row_off = (dst_off_y + y) as usize * stride + dst_off_x as usize;
+        if sy1 <= sy0 {
+            dst[row_off..row_off + dw as usize].fill(0);
+            continue;
+        }
         let iy0 = sy0.floor() as u32;
         let iy1 = (sy1.ceil() as u32).min(sh);
-        let row_off = y as usize * dst_stride_usize;
         for x in 0..dw {
-            let sx0 = x as f32 * x_ratio;
-            let sx1 = (x + 1) as f32 * x_ratio;
+            let sx0 = ((x as f32 - sub_x) * x_ratio).max(0.0);
+            let sx1 = ((x as f32 + 1.0 - sub_x) * x_ratio).min(sw_f);
+            if sx1 <= sx0 {
+                dst[row_off + x as usize] = 0;
+                continue;
+            }
             let ix0 = sx0.floor() as u32;
             let ix1 = (sx1.ceil() as u32).min(sw);
-
             let mut acc = [0f32; 4];
             let mut wsum = 0f32;
             for sy in iy0..iy1 {
@@ -848,133 +999,227 @@ fn resize_area_into(
     }
 }
 
-/// Area-average downscale returning an owned buffer (used by pure tests).
 #[cfg(test)]
 fn resize_area(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
     let mut out = vec![0u32; (dw * dh) as usize];
-    resize_area_into(src, sw, sh, &mut out, dw, dw, dh);
+    resize_area_into(
+        src,
+        sw,
+        sh,
+        &mut out,
+        dw,
+        0,
+        0,
+        dw,
+        dh,
+        dw as f32 / sw.max(1) as f32,
+        dh as f32 / sh.max(1) as f32,
+        0.0,
+        0.0,
+    );
     out
 }
 
 // ---------------------------------------------------------------------------
-// Vector arrow (crisp fallback / standard cursor)
+// Opt-in alpha-derived drop shadow (zero per-frame heap alloc)
 // ---------------------------------------------------------------------------
 
-/// Unit space the arrow polygon is authored in.
-const ARROW_UNITS: f32 = 32.0;
-/// The arrow's polygon vertices in unit space (classic pointer + tail).
-const ARROW_POLY: [(f32, f32); 7] = [
-    (1.0, 1.0),
-    (1.0, 24.0),
-    (6.2, 18.6),
-    (10.0, 28.4),
-    (13.9, 26.6),
-    (10.1, 17.2),
-    (17.6, 17.2),
-];
-/// Tip location in unit space (hotspot).
-const ARROW_TIP: (f32, f32) = (1.0, 1.0);
-/// Outline stroke width in unit space (straddles the polygon edge).
-const OUTLINE_UNITS: f32 = 1.15;
-const FILL_RGB: (f32, f32, f32) = (255.0, 255.0, 255.0);
-const OUTLINE_RGB: (f32, f32, f32) = (18.0, 18.0, 22.0);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct ShadowLayout {
+    pad_l: u32,
+    pad_t: u32,
+    pad_r: u32,
+    pad_b: u32,
+    radius: u32,
+    off_x: i32,
+    off_y: i32,
+}
 
-fn point_in_polygon(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
-    let mut inside = false;
-    let n = poly.len();
-    let mut j = n - 1;
-    for i in 0..n {
-        let (xi, yi) = poly[i];
-        let (xj, yj) = poly[j];
-        if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
-            inside = !inside;
+impl ShadowLayout {
+    fn for_scale(enabled: bool, scale: f32) -> Self {
+        if !enabled {
+            return Self::default();
         }
-        j = i;
+        let s = scale.max(1.0);
+        let radius = ((1.8 * s).round() as u32).clamp(1, 14);
+        let off_x = (0.4 * s).round() as i32;
+        let off_y = (1.6 * s).round() as i32;
+        Self {
+            pad_l: radius + (-off_x).max(0) as u32,
+            pad_t: radius + (-off_y).max(0) as u32,
+            pad_r: radius + off_x.max(0) as u32,
+            pad_b: radius + off_y.max(0) as u32,
+            radius,
+            off_x,
+            off_y,
+        }
     }
-    inside
 }
 
-fn dist_sq_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let dx = bx - ax;
-    let dy = by - ay;
-    let len2 = dx * dx + dy * dy;
-    let t = if len2 <= 0.0 {
-        0.0
-    } else {
-        (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
-    };
-    let ex = px - (ax + t * dx);
-    let ey = py - (ay + t * dy);
-    ex * ex + ey * ey
+struct ShadowScratch {
+    buf_a: Vec<u8>,
+    buf_b: Vec<u8>,
 }
 
-/// Render the white arrow with dark outline at `width` x `height` pixels,
-/// using 3x3 supersampling for clean anti-aliased edges. Returns
-/// premultiplied BGRA; pixels outside the arrow are fully transparent.
-pub fn render_vector_arrow(width: u32, height: u32) -> Vec<u32> {
-    let (w, h) = (width.max(1), height.max(1));
-    let mut out = vec![0u32; (w * h) as usize];
+impl ShadowScratch {
+    fn empty() -> Self {
+        Self {
+            buf_a: Vec::new(),
+            buf_b: Vec::new(),
+        }
+    }
 
-    const SS: u32 = 3;
-    let inv_ss = 1.0 / SS as f32;
-    let half_outline = OUTLINE_UNITS * 0.5;
-    let half_sq = half_outline * half_outline;
-    let total = (SS * SS) as f32;
-    let unit_per_px_x = ARROW_UNITS / w as f32;
-    let unit_per_px_y = ARROW_UNITS / h as f32;
-    let n = ARROW_POLY.len();
+    fn ensure_len(&mut self, len: usize) {
+        if self.buf_a.len() < len {
+            self.buf_a.resize(len, 0);
+        }
+        if self.buf_b.len() < len {
+            self.buf_b.resize(len, 0);
+        }
+    }
+}
 
-    for py in 0..h {
-        for px in 0..w {
-            let mut acc = [0f32; 4];
-            for oy in 0..SS {
-                let uy = (py as f32 + (oy as f32 + 0.5) * inv_ss) * unit_per_px_y;
-                for ox in 0..SS {
-                    let ux = (px as f32 + (ox as f32 + 0.5) * inv_ss) * unit_per_px_x;
-                    let inside = point_in_polygon(ux, uy, &ARROW_POLY);
-                    let mut d2 = f32::MAX;
-                    for i in 0..n {
-                        let a = ARROW_POLY[i];
-                        let b = ARROW_POLY[(i + 1) % n];
-                        d2 = d2.min(dist_sq_to_segment(ux, uy, a.0, a.1, b.0, b.1));
-                    }
-                    let near_edge = d2 <= half_sq;
-                    if inside || near_edge {
-                        let (r, g, b) = if inside && !near_edge {
-                            FILL_RGB
-                        } else {
-                            OUTLINE_RGB
-                        };
-                        acc[0] += 255.0;
-                        acc[1] += r;
-                        acc[2] += g;
-                        acc[3] += b;
-                    }
-                }
+fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
+    let win = (radius * 2 + 1) as u32;
+    let r = radius as i32;
+    let w_i = w as i32;
+    for y in 0..h {
+        let row = y * w;
+        let mut sum: u32 = 0;
+        for dx in -r..=r {
+            let sx = dx.clamp(0, w_i - 1) as usize;
+            sum += src[row + sx] as u32;
+        }
+        dst[row] = (sum / win) as u8;
+        for x in 1..w {
+            let out_x = (x as i32 - r - 1).clamp(0, w_i - 1) as usize;
+            let in_x = (x as i32 + r).clamp(0, w_i - 1) as usize;
+            sum = sum - src[row + out_x] as u32 + src[row + in_x] as u32;
+            dst[row + x] = (sum / win) as u8;
+        }
+    }
+}
+
+fn box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
+    let win = (radius * 2 + 1) as u32;
+    let r = radius as i32;
+    let h_i = h as i32;
+    for x in 0..w {
+        let mut sum: u32 = 0;
+        for dy in -r..=r {
+            let sy = dy.clamp(0, h_i - 1) as usize;
+            sum += src[sy * w + x] as u32;
+        }
+        dst[x] = (sum / win) as u8;
+        for y in 1..h {
+            let out_y = (y as i32 - r - 1).clamp(0, h_i - 1) as usize;
+            let in_y = (y as i32 + r).clamp(0, h_i - 1) as usize;
+            sum = sum - src[out_y * w + x] as u32 + src[in_y * w + x] as u32;
+            dst[y * w + x] = (sum / win) as u8;
+        }
+    }
+}
+
+/// Composite a soft black drop shadow derived solely from the rendered
+/// cursor's alpha channel behind `[cur_x..cur_x+cur_w, cur_y..cur_y+cur_h]`
+/// inside `dst[0..frame_h, 0..frame_w]` (zero heap alloc).
+#[allow(clippy::too_many_arguments)]
+fn composite_alpha_drop_shadow(
+    dst: &mut [u32],
+    dst_stride: u32,
+    frame_w: u32,
+    frame_h: u32,
+    cur_x: u32,
+    cur_y: u32,
+    cur_w: u32,
+    cur_h: u32,
+    layout: ShadowLayout,
+    opacity: f32,
+    scratch_a: &mut [u8],
+    scratch_b: &mut [u8],
+) {
+    if layout.radius == 0 || frame_w == 0 || frame_h == 0 || opacity <= 0.0 {
+        return;
+    }
+    let fw = frame_w as usize;
+    let fh = frame_h as usize;
+    let len = fw * fh;
+    let stride = dst_stride as usize;
+    if scratch_a.len() < len || scratch_b.len() < len {
+        return;
+    }
+
+    let sa = &mut scratch_a[..len];
+    let sb = &mut scratch_b[..len];
+    sa.fill(0);
+
+    // Seed shifted alpha map from the rendered cursor region.
+    let fw_i = fw as i32;
+    let fh_i = fh as i32;
+    for y in 0..cur_h {
+        let sy = (cur_y + y) as i32 + layout.off_y;
+        if sy < 0 || sy >= fh_i {
+            continue;
+        }
+        let d_row = (cur_y + y) as usize * stride;
+        let s_row = sy as usize * fw;
+        for x in 0..cur_w {
+            let sx = (cur_x + x) as i32 + layout.off_x;
+            if sx < 0 || sx >= fw_i {
+                continue;
             }
-            // Premultiplied average over subsamples.
-            out[(py * w + px) as usize] =
-                pack(acc[0] / total, acc[1] / total, acc[2] / total, acc[3] / total);
+            sa[s_row + sx as usize] = (dst[d_row + (cur_x + x) as usize] >> 24) as u8;
         }
     }
-    out
+
+    // Two separable box-blur passes approximate a smooth Gaussian shadow.
+    let r = (layout.radius as usize).max(1);
+    box_blur_h(sa, sb, fw, fh, r);
+    box_blur_v(sb, sa, fw, fh, r);
+    box_blur_h(sa, sb, fw, fh, r);
+    box_blur_v(sb, sa, fw, fh, r);
+
+    // Composite premultiplied black shadow behind existing cursor pixels:
+    // fg OVER (0, 0, 0, shadow_a) preserves fg RGB and keeps RGB <= out_a.
+    let op = opacity.clamp(0.0, 1.0);
+    let cx0 = cur_x as usize;
+    let cy0 = cur_y as usize;
+    let cx1 = (cur_x + cur_w) as usize;
+    let cy1 = (cur_y + cur_h) as usize;
+    for y in 0..fh {
+        let d_row = y * stride;
+        let s_row = y * fw;
+        let in_y = y >= cy0 && y < cy1;
+        for x in 0..fw {
+            let sh_a = (sa[s_row + x] as f32 * op).round() as u32;
+            if in_y && x >= cx0 && x < cx1 {
+                let fg = dst[d_row + x];
+                let fg_a = fg >> 24;
+                let out_a = fg_a + (sh_a * (255 - fg_a) + 127) / 255;
+                dst[d_row + x] = (out_a << 24) | (fg & 0x00FF_FFFF);
+            } else {
+                dst[d_row + x] = sh_a << 24;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Animation timing (pure)
+// Apple-like timeline: 150 ms grow / 600 ms velocity-aware hold / 280 ms shrink
+// + smooth mid-shrink re-inflation
 // ---------------------------------------------------------------------------
 
-/// Decay rate of the critically damped (ζ = 1.0) spring over its normalized
-/// phase `t ∈ [0, 1]`. At ω = 7 the step response is already 99.4% settled at
-/// `t = 0.9` and has no oscillation or post-settle float.
-const SPRING_OMEGA: f32 = 7.0;
+/// Snappy cubic ease-out on `[0, 1]`: fast initial pop, smooth cushion to peak.
+#[inline]
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
 
-/// Normalized critically damped (ζ = 1.0) spring step response on
-/// `t ∈ [0, 1]`: starts at 0 with zero velocity, rises monotonically, and
-/// lands at exactly 1 with no overshoot and a negligible tail (the last 1%
-/// of the phase moves < 0.001), so phase hand-offs and the final settle
-/// never snap or float.
-fn spring_ease(t: f32) -> f32 {
+/// Calm critically damped (`ζ = 1.0`, `ω = 6.0`) spring ease on `[0, 1]`:
+/// starts with zero velocity, glides smoothly back to rest with zero overshoot.
+#[inline]
+fn shrink_spring_ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     if t <= 0.0 {
         return 0.0;
@@ -982,63 +1227,248 @@ fn spring_ease(t: f32) -> f32 {
     if t >= 1.0 {
         return 1.0;
     }
-    let x = SPRING_OMEGA * t;
+    let x = SHRINK_SPRING_OMEGA * t;
     let raw = 1.0 - (1.0 + x) * (-x).exp();
-    // Normalize by the un-scaled value at t = 1 so the curve lands exactly on
-    // 1.0 at the end of the phase.
-    let end = 1.0 - (1.0 + SPRING_OMEGA) * (-SPRING_OMEGA).exp();
+    let end = 1.0 - (1.0 + SHRINK_SPRING_OMEGA) * (-SHRINK_SPRING_OMEGA).exp();
     (raw / end).clamp(0.0, 1.0)
 }
 
-/// Scale factor at `elapsed_ms`: critically damped grow to `max_scale`, hold
-/// for `hold_ms`, critically damped settle back to 1.0. Returns `None` once
-/// finished.
-pub fn scale_at(elapsed_ms: f32, max_scale: f32, hold_ms: f32) -> Option<f32> {
-    if !(elapsed_ms >= 0.0) {
-        return None;
-    }
-    let max_scale = max_scale.max(1.0);
-    let hold_ms = hold_ms.max(0.0);
-    if elapsed_ms < GROW_MS {
-        Some(1.0 + (max_scale - 1.0) * spring_ease(elapsed_ms / GROW_MS))
-    } else if elapsed_ms < GROW_MS + hold_ms {
-        Some(max_scale)
-    } else if elapsed_ms < GROW_MS + hold_ms + SHRINK_MS {
-        let t = (elapsed_ms - GROW_MS - hold_ms) / SHRINK_MS;
-        Some(max_scale - (max_scale - 1.0) * spring_ease(t))
-    } else {
-        None
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PopConfig {
+    pub max_scale: f32,
+    pub grow_ms: f32,
+    pub hold_ms: f32,
+    pub shrink_ms: f32,
+    pub drop_shadow: bool,
+    /// Minimum raw motion speed (counts/sec) that refreshes the hold countdown.
+    pub hold_refresh_velocity: f32,
+}
+
+impl Default for PopConfig {
+    fn default() -> Self {
+        Self {
+            max_scale: 3.5,
+            grow_ms: DEFAULT_GROW_MS,
+            hold_ms: DEFAULT_HOLD_MS,
+            shrink_ms: DEFAULT_SHRINK_MS,
+            drop_shadow: false,
+            hold_refresh_velocity: 390.0,
+        }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Vector arrow cache (no GDI handles; one pre-rendered pixel buffer)
-// ---------------------------------------------------------------------------
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PopPhase {
+    Grow {
+        start_scale: f32,
+        duration_ms: f32,
+        elapsed_ms: f32,
+    },
+    Hold {
+        remaining_ms: f32,
+    },
+    Shrink {
+        elapsed_ms: f32,
+    },
+    Done,
+}
 
-/// One-entry cache keyed by `(max_w, max_h)`. Rendering the supersampled
-/// vector arrow at `max_scale` is the only expensive part of a fallback pop;
-/// caching avoids paying it on every pop. The cached buffer is plain memory
-/// (never an overlay window, DIB or timer) and is only populated when a
-/// vector-arrow fallback actually runs.
-static VECTOR_ARROW_CACHE: Mutex<Option<((u32, u32), Arc<Vec<u32>>)>> = Mutex::new(None);
+/// Stateful, pure, zero-allocation animation timeline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PopTimeline {
+    max_scale: f32,
+    grow_ms: f32,
+    hold_ms: f32,
+    shrink_ms: f32,
+    hold_refresh_velocity: f32,
+    phase: PopPhase,
+    current_scale: f32,
+    energy_window_start_ms: Option<u64>,
+    energy_dist: f32,
+}
 
-fn cached_vector_arrow(width: u32, height: u32) -> Arc<Vec<u32>> {
-    let w = width.max(1);
-    let h = height.max(1);
-    if let Ok(mut guard) = VECTOR_ARROW_CACHE.lock() {
-        if let Some(((cw, ch), pixels)) = guard.as_ref() {
-            if *cw == w && *ch == h {
-                dlog!("overlay: vector arrow cache hit {w}x{h}");
-                return Arc::clone(pixels);
+impl PopTimeline {
+    pub fn new(
+        max_scale: f32,
+        grow_ms: f32,
+        hold_ms: f32,
+        shrink_ms: f32,
+        hold_refresh_velocity: f32,
+    ) -> Self {
+        let max_scale = if max_scale.is_finite() {
+            max_scale.clamp(1.0, 8.0)
+        } else {
+            3.5
+        };
+        let grow_ms = grow_ms.max(1.0);
+        let hold_ms = hold_ms.max(0.0);
+        let shrink_ms = shrink_ms.max(1.0);
+        let hold_refresh_velocity = hold_refresh_velocity.max(50.0);
+        Self {
+            max_scale,
+            grow_ms,
+            hold_ms,
+            shrink_ms,
+            hold_refresh_velocity,
+            phase: PopPhase::Grow {
+                start_scale: 1.0,
+                duration_ms: grow_ms,
+                elapsed_ms: 0.0,
+            },
+            current_scale: 1.0,
+            energy_window_start_ms: None,
+            energy_dist: 0.0,
+        }
+    }
+
+    pub fn is_shrinking(&self) -> bool {
+        matches!(self.phase, PopPhase::Shrink { .. })
+    }
+
+    #[cfg(test)]
+    pub fn is_done(&self) -> bool {
+        matches!(self.phase, PopPhase::Done)
+    }
+
+    #[cfg(test)]
+    pub fn phase(&self) -> PopPhase {
+        self.phase
+    }
+
+    /// Advance the timeline by `dt_ms` (carrying overflow across phase boundaries).
+    pub fn advance(&mut self, dt_ms: f32) -> Option<f32> {
+        let mut remain = if dt_ms.is_finite() && dt_ms > 0.0 {
+            dt_ms
+        } else {
+            0.0
+        };
+        loop {
+            match self.phase {
+                PopPhase::Grow {
+                    start_scale,
+                    duration_ms,
+                    elapsed_ms,
+                } => {
+                    let next = elapsed_ms + remain;
+                    if next < duration_ms {
+                        let t = (next / duration_ms).clamp(0.0, 1.0);
+                        self.current_scale = start_scale + (self.max_scale - start_scale) * ease_out_cubic(t);
+                        self.phase = PopPhase::Grow {
+                            start_scale,
+                            duration_ms,
+                            elapsed_ms: next,
+                        };
+                        return Some(self.current_scale);
+                    }
+                    remain = next - duration_ms;
+                    self.current_scale = self.max_scale;
+                    if self.hold_ms > 0.0 {
+                        self.phase = PopPhase::Hold {
+                            remaining_ms: self.hold_ms,
+                        };
+                        if remain == 0.0 {
+                            return Some(self.current_scale);
+                        }
+                    } else {
+                        self.phase = PopPhase::Shrink { elapsed_ms: 0.0 };
+                    }
+                }
+                PopPhase::Hold { remaining_ms } => {
+                    if remain < remaining_ms {
+                        self.current_scale = self.max_scale;
+                        self.phase = PopPhase::Hold {
+                            remaining_ms: remaining_ms - remain,
+                        };
+                        return Some(self.current_scale);
+                    }
+                    remain -= remaining_ms;
+                    self.phase = PopPhase::Shrink { elapsed_ms: 0.0 };
+                }
+                PopPhase::Shrink { elapsed_ms } => {
+                    let next = elapsed_ms + remain;
+                    if next < self.shrink_ms {
+                        let t = (next / self.shrink_ms).clamp(0.0, 1.0);
+                        self.current_scale =
+                            self.max_scale - (self.max_scale - 1.0) * shrink_spring_ease(t);
+                        self.phase = PopPhase::Shrink { elapsed_ms: next };
+                        return Some(self.current_scale);
+                    }
+                    self.current_scale = 1.0;
+                    self.phase = PopPhase::Done;
+                    return None;
+                }
+                PopPhase::Done => return None,
             }
         }
-        dlog!("overlay: vector arrow cache miss - rendering supersampled {w}x{h}");
-        let pixels = Arc::new(render_vector_arrow(w, h));
-        *guard = Some(((w, h), Arc::clone(&pixels)));
-        pixels
-    } else {
-        // Poisoned cache: never fail the pop, just render uncached.
-        Arc::new(render_vector_arrow(w, h))
+    }
+
+    /// Refresh the hold countdown if the observed speed reflects continued shake energy.
+    pub fn notify_motion_speed(&mut self, speed_cps: f32) {
+        if speed_cps >= self.hold_refresh_velocity {
+            if let PopPhase::Hold { remaining_ms } = &mut self.phase {
+                *remaining_ms = self.hold_ms;
+            }
+        }
+    }
+
+    /// Accumulate a raw mouse delta over a ~25 ms energy window and refresh the
+    /// hold timer when active hand speed exceeds `hold_refresh_velocity`.
+    pub fn notify_raw_delta(&mut self, dx: f32, dy: f32, t_ms: u64) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let step = (dx * dx + dy * dy).sqrt();
+        if step <= 0.0 {
+            return;
+        }
+        let start = match self.energy_window_start_ms {
+            Some(s) if t_ms >= s && t_ms.saturating_sub(s) <= 80 => s,
+            _ => {
+                self.energy_window_start_ms = Some(t_ms);
+                self.energy_dist = 0.0;
+                t_ms
+            }
+        };
+        self.energy_dist += step;
+        let win_ms = t_ms.saturating_sub(start);
+        if win_ms >= 25 || self.energy_dist * 1000.0 / 25.0 >= self.hold_refresh_velocity {
+            let speed = self.energy_dist * 1000.0 / win_ms.max(10) as f32;
+            self.notify_motion_speed(speed);
+            self.energy_window_start_ms = Some(t_ms);
+            self.energy_dist = 0.0;
+        }
+    }
+
+    /// Smoothly re-inflate back toward `max_scale` from the current scale if
+    /// shrinking (or refresh the hold timer if holding). Never snaps to 1.0x.
+    pub fn reinflate(&mut self) -> bool {
+        match self.phase {
+            PopPhase::Shrink { .. } => {
+                let s = self.current_scale.clamp(1.0, self.max_scale);
+                let span = (self.max_scale - 1.0).max(1e-4);
+                let frac = ((s - 1.0) / span).clamp(0.0, 1.0);
+                if frac >= 0.995 {
+                    self.current_scale = self.max_scale;
+                    self.phase = PopPhase::Hold {
+                        remaining_ms: self.hold_ms,
+                    };
+                } else {
+                    self.phase = PopPhase::Grow {
+                        start_scale: s,
+                        duration_ms: (self.grow_ms * (1.0 - frac)).max(25.0),
+                        elapsed_ms: 0.0,
+                    };
+                }
+                true
+            }
+            PopPhase::Hold { remaining_ms } => {
+                self.phase = PopPhase::Hold {
+                    remaining_ms: remaining_ms.max(self.hold_ms),
+                };
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1046,11 +1476,6 @@ fn cached_vector_arrow(width: u32, height: u32) -> Arc<Vec<u32>> {
 // Frame pacing (DwmFlush when available, high-res Instant fallback)
 // ---------------------------------------------------------------------------
 
-/// Paces frames on the active overlay. Prefers `DwmIsCompositionEnabled` +
-/// `DwmFlush` so each frame lands on a compositor refresh; if DWM is
-/// unavailable/disabled/failing it falls back to an `Instant` deadline loop
-/// with short sleeps and a sub-millisecond spin tail. Holds no OS handles or
-/// allocations; lives inside `Animator` and is dropped when the pop settles.
 pub struct FramePacer {
     dwm_ok: bool,
     dwm_checked: bool,
@@ -1066,8 +1491,6 @@ impl FramePacer {
         }
     }
 
-    /// Wait until the next frame should be rendered. Called only while an
-    /// animation is active.
     pub fn wait_next_frame(&mut self) {
         if self.dwm_ok {
             if !self.dwm_checked {
@@ -1121,9 +1544,6 @@ impl Default for FramePacer {
     }
 }
 
-/// Current monitor + effective DPI under the cursor position (per-monitor v2
-/// physical pixels). `None` values mean the query failed; callers fall back
-/// to the previous monitor without changing the animation.
 fn monitor_and_dpi_at(pt: POINT) -> (HMONITOR, u32) {
     unsafe {
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -1156,43 +1576,90 @@ pub fn process_memory_bytes() -> Option<(usize, usize)> {
     }
 }
 
-/// Pure helper: scale cursor base dimensions and hotspot when a monitor's
-/// effective DPI differs from the system DPI used to capture the bitmap.
+// ---------------------------------------------------------------------------
+// Subpixel hotspot alignment & DPI scaling
+// ---------------------------------------------------------------------------
+
+/// Scale base dimensions and hotspot when a monitor's effective DPI differs
+/// from the system DPI used to capture the cursor bitmap.
 fn scaled_base_for_dpi(
     base_w: u32,
     base_h: u32,
-    hotspot_x: i32,
-    hotspot_y: i32,
+    hotspot_x: f32,
+    hotspot_y: f32,
     system_dpi: u32,
     monitor_dpi: u32,
 ) -> (u32, u32, f32, f32) {
     if system_dpi == 0 || monitor_dpi == 0 || system_dpi == monitor_dpi {
-        return (base_w.max(1), base_h.max(1), hotspot_x as f32, hotspot_y as f32);
+        return (base_w.max(1), base_h.max(1), hotspot_x, hotspot_y);
     }
     let factor = monitor_dpi as f32 / system_dpi as f32;
     let sw = ((base_w as f32 * factor).round() as u32).max(1);
     let sh = ((base_h as f32 * factor).round() as u32).max(1);
-    (sw, sh, hotspot_x as f32 * factor, hotspot_y as f32 * factor)
+    (sw, sh, (hotspot_x + 0.5) * factor - 0.5, (hotspot_y + 0.5) * factor - 0.5)
 }
 
-/// Pure helper: compute layered-window top-left origin so the scaled hotspot
-/// stays pinned under `pt`, safe for negative multi-monitor coordinates.
-fn overlay_origin(
-    pt_x: i32,
-    pt_y: i32,
-    hotspot_x: f32,
-    hotspot_y: f32,
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SubpixelPlacement {
+    win_hx: i32,
+    win_hy: i32,
+    sub_x: f32,
+    sub_y: f32,
+    cur_w: u32,
+    cur_h: u32,
+    frame_w: u32,
+    frame_h: u32,
+}
+
+fn compute_placement(
     base_w: u32,
     base_h: u32,
-    tw: u32,
-    th: u32,
+    hotspot_x: f32,
+    hotspot_y: f32,
+    scale: f32,
+    shadow: ShadowLayout,
+    cap_w: u32,
+    cap_h: u32,
+) -> SubpixelPlacement {
+    let scaled_hx = (hotspot_x + 0.5) * scale - 0.5;
+    let scaled_hy = (hotspot_y + 0.5) * scale - 0.5;
+    let win_hx = scaled_hx.round() as i32;
+    let win_hy = scaled_hy.round() as i32;
+    let sub_x = win_hx as f32 - scaled_hx;
+    let sub_y = win_hy as f32 - scaled_hy;
+    let max_cur_w = cap_w.saturating_sub(shadow.pad_l + shadow.pad_r).max(1);
+    let max_cur_h = cap_h.saturating_sub(shadow.pad_t + shadow.pad_b).max(1);
+    let cur_w = ((base_w as f32 * scale).ceil() as u32 + 1)
+        .max(1)
+        .min(max_cur_w);
+    let cur_h = ((base_h as f32 * scale).ceil() as u32 + 1)
+        .max(1)
+        .min(max_cur_h);
+    let frame_w = (cur_w + shadow.pad_l + shadow.pad_r).min(cap_w);
+    let frame_h = (cur_h + shadow.pad_t + shadow.pad_b).min(cap_h);
+    SubpixelPlacement {
+        win_hx,
+        win_hy,
+        sub_x,
+        sub_y,
+        cur_w,
+        cur_h,
+        frame_w,
+        frame_h,
+    }
+}
+
+fn overlay_origin_for(
+    pt_x: i32,
+    pt_y: i32,
+    win_hx: i32,
+    win_hy: i32,
+    pad_l: u32,
+    pad_t: u32,
 ) -> (i32, i32) {
-    let hx = hotspot_x * (tw as f32 / base_w.max(1) as f32);
-    let hy = hotspot_y * (th as f32 / base_h.max(1) as f32);
-    (
-        pt_x.saturating_sub(hx.round() as i32),
-        pt_y.saturating_sub(hy.round() as i32),
-    )
+    let ox = win_hx.saturating_add(pad_l as i32);
+    let oy = win_hy.saturating_add(pad_t as i32);
+    (pt_x.saturating_sub(ox), pt_y.saturating_sub(oy))
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,8 +1669,6 @@ fn overlay_origin(
 static OVERLAY_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 const HGDI_ERROR_VAL: HGDIOBJ = usize::MAX as HGDIOBJ;
 
-/// Owns the layered window and its single DIB section. Everything is freed
-/// in `Drop`, which runs as soon as the animation settles.
 struct Overlay {
     hwnd: HWND,
     mem_dc: HDC,
@@ -1239,7 +1704,6 @@ impl Overlay {
                 }
             }
 
-            // Click-through, topmost, out of Alt-Tab/taskbar, never activated.
             let ex_style = WS_EX_LAYERED
                 | WS_EX_TRANSPARENT
                 | WS_EX_TOPMOST
@@ -1262,9 +1726,7 @@ impl Overlay {
             );
             if hwnd.is_null() {
                 let err = io::Error::last_os_error();
-                dlog!(
-                    "overlay: CreateWindowExW failed (ex_style=0x{ex_style:X}): {err}"
-                );
+                dlog!("overlay: CreateWindowExW failed (ex_style=0x{ex_style:X}): {err}");
                 return Err(err);
             }
 
@@ -1299,7 +1761,6 @@ impl Overlay {
                 return Err(err);
             }
 
-            // Topmost + no activation. UpdateLayeredWindow positions it later.
             SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -1327,25 +1788,25 @@ impl Overlay {
         }
     }
 
-    /// Render directly into the DIB section via `fill(dst, stride)` (zero
-    /// per-frame heap allocation) and upload via `UpdateLayeredWindow`.
+    /// Render directly into the DIB section via `fill(dst, stride)`, sample the
+    /// freshest `GetCursorPos()` immediately before `UpdateLayeredWindow` for
+    /// zero-lag tracking, and present.
+    #[allow(clippy::too_many_arguments)]
     fn render_and_present<F>(
         &mut self,
         w: u32,
         h: u32,
-        dst_x: i32,
-        dst_y: i32,
+        fallback_pt: POINT,
+        win_hx: i32,
+        win_hy: i32,
+        pad_l: u32,
+        pad_t: u32,
         fill: F,
     ) -> io::Result<()>
     where
         F: FnOnce(&mut [u32], u32),
     {
         if w == 0 || h == 0 || w > self.cap_w || h > self.cap_h {
-            dlog!(
-                "overlay: frame {w}x{h} exceeds DIB {}x{}",
-                self.cap_w,
-                self.cap_h
-            );
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "frame larger than DIB",
@@ -1355,6 +1816,11 @@ impl Overlay {
             let cap_len = (self.cap_w as usize) * (self.cap_h as usize);
             let dst = std::slice::from_raw_parts_mut(self.bits, cap_len);
             fill(dst, self.cap_w);
+
+            // Re-sample cursor position right before compositing to eliminate
+            // rendering-time lag during rapid wrist shakes.
+            let live_pt = cursor_pos().unwrap_or(fallback_pt);
+            let (dst_x, dst_y) = overlay_origin_for(live_pt.x, live_pt.y, win_hx, win_hy, pad_l, pad_t);
 
             let screen_dc = match ScreenDc::acquire() {
                 Ok(dc) => dc,
@@ -1386,7 +1852,6 @@ impl Overlay {
                 &blend,
                 ULW_ALPHA,
             );
-            // Capture GetLastError before ScreenDc drops and calls ReleaseDC.
             let failure = if ok == 0 {
                 Some(io::Error::last_os_error())
             } else {
@@ -1407,10 +1872,6 @@ impl Overlay {
                 self.shown = true;
                 dlog!(
                     "overlay: first frame shown via UpdateLayeredWindow at ({dst_x},{dst_y}) {w}x{h} (GetLastError=0); ShowWindow(SW_SHOWNOACTIVATE) was_visible={was_visible}"
-                );
-            } else {
-                dlog!(
-                    "overlay: UpdateLayeredWindow ok at ({dst_x},{dst_y}) {w}x{h} (GetLastError=0)"
                 );
             }
             Ok(())
@@ -1441,87 +1902,110 @@ impl Drop for Overlay {
 // Animator (public API used by main)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScaleMode {
-    /// Native-resolution bitmap: bilinear upscale each frame.
-    UpscaleNative,
-    /// Pre-rendered vector arrow at max size: area-average downscale.
-    DownscaleHiRes,
-}
-
 struct Source {
-    /// Pixels at either native size or max (pre-rendered) size. The vector
-    /// arrow path shares one cached `Arc` buffer across pops.
     pixels: Arc<Vec<u32>>,
     px_w: u32,
     px_h: u32,
+    /// Logical 1.0x cursor size in the target monitor's physical pixels.
     base_w: u32,
     base_h: u32,
+    /// Hotspot in logical 1.0x coordinates (`base_w × base_h` space).
     hotspot_x: f32,
     hotspot_y: f32,
-    mode: ScaleMode,
 }
 
-/// Build the render source for `image` at `max_scale` scaled for mixed-DPI
-/// monitors. Returns the source and the overlay's maximum `(width, height)` in
-/// physical pixels.
 fn build_source_dpi(
-    image: CursorImage,
+    base_image: &CursorImage,
+    hi_image: Option<CursorImage>,
     max_scale: f32,
+    drop_shadow: bool,
     system_dpi: u32,
     monitor_dpi: u32,
 ) -> (Source, u32, u32) {
-    let (raw_w, raw_h) = image.base_size();
-    let (raw_hx, raw_hy) = image.hotspot();
-    let (base_w, base_h, hotspot_x, hotspot_y) =
-        scaled_base_for_dpi(raw_w, raw_h, raw_hx, raw_hy, system_dpi, monitor_dpi);
-    let max_w = ((base_w as f32 * max_scale).ceil() as u32).max(1);
-    let max_h = ((base_h as f32 * max_scale).ceil() as u32).max(1);
+    let (raw_w, raw_h) = base_image.base_size();
+    let (raw_hx, raw_hy) = base_image.hotspot();
+    let (base_w, base_h, base_hx, base_hy) = scaled_base_for_dpi(
+        raw_w,
+        raw_h,
+        raw_hx as f32,
+        raw_hy as f32,
+        system_dpi,
+        monitor_dpi,
+    );
 
-    let source = match image {
-        CursorImage::Bitmap {
-            width,
-            height,
-            pixels,
-            ..
-        } => Source {
-            pixels: Arc::new(pixels),
-            px_w: width,
-            px_h: height,
-            base_w,
-            base_h,
-            hotspot_x,
-            hotspot_y,
-            mode: ScaleMode::UpscaleNative,
-        },
-        CursorImage::VectorArrow { .. } => Source {
-            pixels: cached_vector_arrow(max_w, max_h),
-            px_w: max_w,
-            px_h: max_h,
-            base_w,
-            base_h,
-            hotspot_x,
-            hotspot_y,
-            mode: ScaleMode::DownscaleHiRes,
-        },
+    let (pixels, px_w, px_h, hotspot_x, hotspot_y) = match hi_image {
+        Some(hi) if hi.width > 0 && hi.height > 0 => {
+            let hx = (hi.hotspot_x as f32 + 0.5) * (base_w as f32 / hi.width as f32) - 0.5;
+            let hy = (hi.hotspot_y as f32 + 0.5) * (base_h as f32 / hi.height as f32) - 0.5;
+            (Arc::new(hi.pixels), hi.width, hi.height, hx, hy)
+        }
+        _ => (
+            Arc::new(base_image.pixels.clone()),
+            base_image.width,
+            base_image.height,
+            base_hx,
+            base_hy,
+        ),
     };
-    (source, max_w, max_h)
+
+    let max_shadow = ShadowLayout::for_scale(drop_shadow, max_scale);
+    let cap_w = ((base_w as f32 * max_scale).ceil() as u32 + 1).max(1)
+        + max_shadow.pad_l
+        + max_shadow.pad_r;
+    let cap_h = ((base_h as f32 * max_scale).ceil() as u32 + 1).max(1)
+        + max_shadow.pad_t
+        + max_shadow.pad_b;
+
+    (
+        Source {
+            pixels,
+            px_w,
+            px_h,
+            base_w,
+            base_h,
+            hotspot_x,
+            hotspot_y,
+        },
+        cap_w,
+        cap_h,
+    )
 }
 
-#[cfg(test)]
-fn build_source(image: CursorImage, max_scale: f32) -> (Source, u32, u32) {
-    build_source_dpi(image, max_scale, 96, 96)
+unsafe fn capture_source_for_handle(
+    hcursor: HCURSOR,
+    max_scale: f32,
+    drop_shadow: bool,
+    system_dpi: u32,
+    monitor_dpi: u32,
+) -> Option<(Source, u32, u32)> {
+    let base = cursor_image_from_handle(hcursor)?;
+    let factor = if system_dpi > 0 && monitor_dpi > 0 {
+        monitor_dpi as f32 / system_dpi as f32
+    } else {
+        1.0
+    };
+    let desired_w = ((base.width as f32 * factor * max_scale).ceil() as u32).clamp(1, 256);
+    let hi = try_capture_hires_arrow(hcursor, base.width, desired_w);
+    Some(build_source_dpi(
+        &base,
+        hi,
+        max_scale,
+        drop_shadow,
+        system_dpi,
+        monitor_dpi,
+    ))
 }
 
 /// Reason `Animator::start` did not create an overlay.
 pub enum StartError {
     /// Rejected by `arrow_only_pop` right before capture (already logged).
     Filtered,
+    /// Active cursor bitmap could not be read or was completely transparent.
+    CaptureFailed,
     /// Win32 window/GDI error during startup.
     Io(io::Error),
 }
 
-/// Pure decision for cursor/DPI/monitor changes observed during an active pop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TransitionAction {
     Keep,
@@ -1558,13 +2042,12 @@ fn cursor_pos() -> io::Result<POINT> {
 pub struct Animator {
     overlay: Overlay,
     source: Source,
+    shadow_scratch: ShadowScratch,
     max_scale: f32,
-    hold_ms: f32,
-    /// High-resolution start reference (`Instant` is QPC-backed on Windows).
-    started: Instant,
-    /// Compositor/Instant pacer; lives only as long as the pop.
+    drop_shadow: bool,
+    timeline: PopTimeline,
+    last_tick: Instant,
     pacer: FramePacer,
-    /// Monitor + effective DPI the current source/overlay was built for.
     monitor: HMONITOR,
     dpi: u32,
     system_dpi: u32,
@@ -1575,117 +2058,124 @@ pub struct Animator {
 }
 
 impl Animator {
-    /// Atomically observe/validate the active cursor, capture its bitmap, and
-    /// spin up the overlay for one animation. Rejects non-arrow cursors before
-    /// any overlay window or DIB is created when `arrow_only_pop` is `true`.
+    /// Atomically validate the active cursor, capture its live theme bitmap
+    /// (never a hardcoded arrow), and spin up the overlay.
     pub fn start(
-        max_scale: f32,
-        hold_ms: u32,
+        pop: PopConfig,
         arrow_only_pop: bool,
         now_ms: u64,
     ) -> Result<Self, StartError> {
         dlog!(
-            "overlay: Animator::start max_scale={max_scale} hold_ms={hold_ms} arrow_only_pop={arrow_only_pop} now_ms={now_ms}"
+            "overlay: Animator::start max_scale={} grow={}ms hold={}ms shrink={}ms shadow={} arrow_only={} now_ms={now_ms}",
+            pop.max_scale,
+            pop.grow_ms,
+            pop.hold_ms,
+            pop.shrink_ms,
+            pop.drop_shadow,
+            arrow_only_pop
         );
         let obs = observe_active_cursor();
         if !should_pop_cursor(arrow_only_pop, obs.kind) {
             log_rejected_cursor("start", &obs);
             return Err(StartError::Filtered);
         }
+        if obs.raw_hcursor.is_null() {
+            return Err(StartError::CaptureFailed);
+        }
 
-        let image = if !obs.raw_hcursor.is_null() {
-            unsafe { cursor_image_from_handle(obs.raw_hcursor) }
-        } else {
-            CursorImage::fallback_arrow()
-        };
-        let system_dpi = unsafe { GetDpiForSystem() };
-        let (pt, monitor, dpi, window_hwnd) = match cursor_pos() {
-            Ok(pt) => {
-                let (m, d) = monitor_and_dpi_at(pt);
-                let hwnd = unsafe { WindowFromPoint(pt) };
-                (Some(pt), m, d, hwnd)
-            }
-            Err(e) => {
-                dlog!("overlay: GetCursorPos at start failed: {e}");
-                (None, null_mut(), 0, null_mut())
-            }
-        };
-        let _ = pt;
-        Self::build_with(
-            image,
-            max_scale,
-            hold_ms,
-            system_dpi,
-            monitor,
-            dpi,
-            arrow_only_pop,
-            obs.raw_hcursor,
-            window_hwnd,
-            true,
-        )
-        .map_err(StartError::Io)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_with(
-        image: CursorImage,
-        max_scale: f32,
-        hold_ms: u32,
-        system_dpi: u32,
-        monitor: HMONITOR,
-        dpi: u32,
-        arrow_only_pop: bool,
-        captured_hcursor: HCURSOR,
-        window_hwnd: HWND,
-        track_live_cursor: bool,
-    ) -> io::Result<Self> {
-        let max_scale = if max_scale.is_finite() {
-            max_scale.clamp(1.0, 8.0)
+        let max_scale = if pop.max_scale.is_finite() {
+            pop.max_scale.clamp(1.0, 8.0)
         } else {
             3.5
         };
-        let hold_ms = (hold_ms.min(5000)) as f32;
-        let (source, max_w, max_h) = build_source_dpi(image, max_scale, system_dpi, dpi);
-        let (base_w, base_h) = (source.base_w, source.base_h);
-        let (hs_x, hs_y) = (source.hotspot_x, source.hotspot_y);
-
-        let overlay = match Overlay::new(max_w, max_h) {
-            Ok(o) => o,
+        let system_dpi = unsafe { GetDpiForSystem() };
+        let (monitor, dpi, window_hwnd) = match cursor_pos() {
+            Ok(pt) => {
+                let (m, d) = monitor_and_dpi_at(pt);
+                let hwnd = unsafe { WindowFromPoint(pt) };
+                (m, d, hwnd)
+            }
             Err(e) => {
-                dlog!("overlay: Overlay::new({max_w}x{max_h}) failed: {e}");
-                return Err(e);
+                dlog!("overlay: GetCursorPos at start failed: {e}");
+                (null_mut(), 0, null_mut())
             }
         };
 
+        let (source, cap_w, cap_h) = unsafe {
+            capture_source_for_handle(obs.raw_hcursor, max_scale, pop.drop_shadow, system_dpi, dpi)
+        }
+        .ok_or(StartError::CaptureFailed)?;
+
+        let overlay = match Overlay::new(cap_w, cap_h) {
+            Ok(o) => o,
+            Err(e) => {
+                dlog!("overlay: Overlay::new({cap_w}x{cap_h}) failed: {e}");
+                return Err(StartError::Io(e));
+            }
+        };
+        let mut shadow_scratch = ShadowScratch::empty();
+        if pop.drop_shadow {
+            shadow_scratch.ensure_len((cap_w as usize) * (cap_h as usize));
+        }
+
+        let timeline = PopTimeline::new(
+            max_scale,
+            pop.grow_ms,
+            pop.hold_ms,
+            pop.shrink_ms,
+            pop.hold_refresh_velocity,
+        );
+        let now = Instant::now();
         dlog!(
-            "overlay: animator ready base={base_w}x{base_h} max={max_w}x{max_h} hotspot=({hs_x},{hs_y}) scale={max_scale} hold_ms={hold_ms} monitor=0x{:X} dpi={dpi} sys_dpi={system_dpi} hCursor=0x{:X} hwnd=0x{:X}",
+            "overlay: animator ready src={}x{} base={}x{} cap={cap_w}x{cap_h} hs=({:.2},{:.2}) scale={max_scale} shadow={} monitor=0x{:X} dpi={dpi} sys_dpi={system_dpi} hCursor=0x{:X} hwnd=0x{:X}",
+            source.px_w,
+            source.px_h,
+            source.base_w,
+            source.base_h,
+            source.hotspot_x,
+            source.hotspot_y,
+            pop.drop_shadow,
             monitor as usize,
-            captured_hcursor as usize,
+            obs.raw_hcursor as usize,
             window_hwnd as usize
         );
         Ok(Self {
             overlay,
             source,
+            shadow_scratch,
             max_scale,
-            hold_ms,
-            started: Instant::now(),
+            drop_shadow: pop.drop_shadow,
+            timeline,
+            last_tick: now,
             pacer: FramePacer::new(),
             monitor,
             dpi,
             system_dpi,
             arrow_only_pop,
-            captured_hcursor,
+            captured_hcursor: obs.raw_hcursor,
             window_hwnd,
-            track_live_cursor,
+            track_live_cursor: true,
         })
     }
 
-    /// Advance the animation to the current high-resolution time. Returns
-    /// `false` when the cursor has fully settled back to 1.0x or a live
-    /// cursor transition requires aborting immediately.
+    pub fn notify_motion(&mut self, dx: f32, dy: f32, t_ms: u64) {
+        self.timeline.notify_raw_delta(dx, dy, t_ms);
+    }
+
+    pub fn is_shrinking(&self) -> bool {
+        self.timeline.is_shrinking()
+    }
+
+    pub fn reinflate(&mut self) -> bool {
+        self.timeline.reinflate()
+    }
+
     pub fn step(&mut self) -> bool {
-        let elapsed = self.started.elapsed().as_secs_f32() * 1000.0;
-        let Some(scale) = scale_at(elapsed, self.max_scale, self.hold_ms) else {
+        let now = Instant::now();
+        let dt_ms = now.duration_since(self.last_tick).as_secs_f32() * 1000.0;
+        self.last_tick = now;
+
+        let Some(scale) = self.timeline.advance(dt_ms) else {
             return false;
         };
         let pt = match cursor_pos() {
@@ -1699,20 +2189,15 @@ impl Animator {
             return false;
         }
         if let Err(e) = self.render_at(pt, scale) {
-            dlog!("overlay: frame at {elapsed:.1} ms (scale {scale:.2}x) failed: {e}");
+            dlog!("overlay: frame failed (scale {scale:.2}x): {e}");
         }
         true
     }
 
-    /// Pause until the next frame is due: `DwmFlush` when DWM composition is
-    /// available, otherwise an `Instant` deadline. Only called while active.
     pub fn wait_next_frame(&mut self) {
         self.pacer.wait_next_frame();
     }
 
-    /// Re-validate cursor kind, `hCursor`, monitor, DPI, and HWND under the
-    /// cursor during an active pop. Returns `false` if the animation must
-    /// abort immediately (non-arrow transition or failed handle rebase).
     fn sync_live_cursor(&mut self, pt: POINT) -> bool {
         let obs = observe_active_cursor();
         let (hmon, dpi) = monitor_and_dpi_at(pt);
@@ -1750,24 +2235,28 @@ impl Animator {
                     "anim: mid-animation rebase (mon_changed={mon_changed} dpi={}->{new_dpi} hcursor_changed={hcursor_changed} hwnd_changed={hwnd_changed})",
                     self.dpi
                 );
-                let image = if !obs.raw_hcursor.is_null() {
-                    unsafe { cursor_image_from_handle(obs.raw_hcursor) }
-                } else {
-                    CursorImage::fallback_arrow()
+                let Some((new_source, cap_w, cap_h)) = (unsafe {
+                    capture_source_for_handle(
+                        obs.raw_hcursor,
+                        self.max_scale,
+                        self.drop_shadow,
+                        self.system_dpi,
+                        new_dpi,
+                    )
+                }) else {
+                    return !hcursor_changed;
                 };
-                let (new_source, max_w, max_h) =
-                    build_source_dpi(image, self.max_scale, self.system_dpi, new_dpi);
-                let (base_w, base_h) = (new_source.base_w, new_source.base_h);
-                if max_w != self.overlay.cap_w || max_h != self.overlay.cap_h {
-                    match Overlay::new(max_w, max_h) {
+                if cap_w != self.overlay.cap_w || cap_h != self.overlay.cap_h {
+                    match Overlay::new(cap_w, cap_h) {
                         Ok(o) => self.overlay = o,
                         Err(e) => {
-                            dlog!(
-                                "anim: rebase Overlay::new({max_w}x{max_h}) failed: {e}"
-                            );
-                            // Never show a stale cursor snapshot after hCursor changed.
+                            dlog!("anim: rebase Overlay::new({cap_w}x{cap_h}) failed: {e}");
                             return !hcursor_changed;
                         }
+                    }
+                    if self.drop_shadow {
+                        self.shadow_scratch
+                            .ensure_len((cap_w as usize) * (cap_h as usize));
                     }
                 }
                 if !hmon.is_null() {
@@ -1779,47 +2268,106 @@ impl Animator {
                 self.captured_hcursor = obs.raw_hcursor;
                 self.window_hwnd = hwnd;
                 self.source = new_source;
-                dlog!(
-                    "anim: rebased overlay base={base_w}x{base_h} max={max_w}x{max_h} dpi={new_dpi} hCursor=0x{:X} at cursor ({},{})",
-                    self.captured_hcursor as usize,
-                    pt.x,
-                    pt.y
-                );
                 true
             }
         }
     }
 
     fn render_at(&mut self, pt: POINT, scale: f32) -> io::Result<()> {
+        let shadow = ShadowLayout::for_scale(self.drop_shadow, scale);
         let s = &self.source;
-        let tw = ((s.base_w as f32 * scale).round() as u32)
-            .max(1)
-            .min(self.overlay.cap_w);
-        let th = ((s.base_h as f32 * scale).round() as u32)
-            .max(1)
-            .min(self.overlay.cap_h);
-        let (dst_x, dst_y) = overlay_origin(
-            pt.x,
-            pt.y,
-            s.hotspot_x,
-            s.hotspot_y,
+        let place = compute_placement(
             s.base_w,
             s.base_h,
-            tw,
-            th,
+            s.hotspot_x,
+            s.hotspot_y,
+            scale,
+            shadow,
+            self.overlay.cap_w,
+            self.overlay.cap_h,
         );
+        let eff_sx = (s.base_w as f32 * scale) / s.px_w.max(1) as f32;
+        let eff_sy = (s.base_h as f32 * scale) / s.px_h.max(1) as f32;
         let src = s.pixels.as_slice();
-        let (sw, sh, mode) = (s.px_w, s.px_h, s.mode);
-        self.overlay.render_and_present(tw, th, dst_x, dst_y, |dst, stride| match mode {
-            ScaleMode::UpscaleNative => resize_bilinear_into(src, sw, sh, dst, stride, tw, th),
-            ScaleMode::DownscaleHiRes => resize_area_into(src, sw, sh, dst, stride, tw, th),
-        })
+        let (sw, sh) = (s.px_w, s.px_h);
+        let use_area = eff_sx < 1.0 && eff_sy < 1.0;
+        let drop_shadow = self.drop_shadow;
+        let scratch = &mut self.shadow_scratch;
+
+        self.overlay.render_and_present(
+            place.frame_w,
+            place.frame_h,
+            pt,
+            place.win_hx,
+            place.win_hy,
+            shadow.pad_l,
+            shadow.pad_t,
+            |dst, stride| {
+                if drop_shadow && (shadow.pad_l > 0 || shadow.pad_t > 0) {
+                    // Clear full frame rows before drawing padded cursor + shadow.
+                    for y in 0..place.frame_h as usize {
+                        let row = y * stride as usize;
+                        dst[row..row + place.frame_w as usize].fill(0);
+                    }
+                }
+                if use_area {
+                    resize_area_into(
+                        src,
+                        sw,
+                        sh,
+                        dst,
+                        stride,
+                        shadow.pad_l,
+                        shadow.pad_t,
+                        place.cur_w,
+                        place.cur_h,
+                        eff_sx,
+                        eff_sy,
+                        place.sub_x,
+                        place.sub_y,
+                    );
+                } else {
+                    resize_bicubic_into(
+                        src,
+                        sw,
+                        sh,
+                        dst,
+                        stride,
+                        shadow.pad_l,
+                        shadow.pad_t,
+                        place.cur_w,
+                        place.cur_h,
+                        eff_sx,
+                        eff_sy,
+                        place.sub_x,
+                        place.sub_y,
+                    );
+                }
+                if drop_shadow {
+                    composite_alpha_drop_shadow(
+                        dst,
+                        stride,
+                        place.frame_w,
+                        place.frame_h,
+                        shadow.pad_l,
+                        shadow.pad_t,
+                        place.cur_w,
+                        place.cur_h,
+                        shadow,
+                        DEFAULT_SHADOW_OPACITY,
+                        &mut scratch.buf_a,
+                        &mut scratch.buf_b,
+                    );
+                }
+            },
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON};
 
     fn alpha(p: u32) -> u32 {
         p >> 24
@@ -1834,17 +2382,6 @@ mod tests {
         p & 0xFF
     }
 
-    // ---- custom cursor snapshot helpers (in-memory GDI only) ------------
-
-    use windows_sys::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, DIB_RGB_COLORS,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, DestroyIcon, LoadCursorW, HICON, IDC_ARROW, IDC_WAIT,
-    };
-
-    /// A custom cursor created entirely in memory (no files, no registry, no
-    /// `%APPDATA%`), destroyed on drop.
     struct TestCursor {
         handle: HCURSOR,
     }
@@ -1859,7 +2396,8 @@ mod tests {
         }
     }
 
-    /// Top-down 32bpp DIB section filled with `pixels`.
+    use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
+
     unsafe fn make_color_dib(w: u32, h: u32, pixels: &[u32]) -> (HDC, HBITMAP) {
         assert_eq!(pixels.len(), (w * h) as usize);
         let dc = CreateCompatibleDC(null_mut());
@@ -1872,7 +2410,6 @@ mod tests {
         (dc, bmp)
     }
 
-    /// Top-down 1bpp DIB section holding an AND mask (`true` = transparent).
     unsafe fn make_mask_dib(w: u32, h: u32, mask: &[bool]) -> (HDC, HBITMAP) {
         assert_eq!(mask.len(), (w * h) as usize);
         let dc = CreateCompatibleDC(null_mut());
@@ -1903,7 +2440,6 @@ mod tests {
         (dc, bmp)
     }
 
-    /// Top-down 24bpp DIB section (no alpha channel) holding `argb` colors.
     unsafe fn make_color_dib_24(w: u32, h: u32, argb: &[u32]) -> (HDC, HBITMAP) {
         assert_eq!(argb.len(), (w * h) as usize);
         let dc = CreateCompatibleDC(null_mut());
@@ -1929,7 +2465,6 @@ mod tests {
         (dc, bmp)
     }
 
-    /// Build a custom color cursor through `CreateIconIndirect`.
     fn custom_cursor(
         w: u32,
         h: u32,
@@ -1941,7 +2476,7 @@ mod tests {
             let (color_dc, color_bmp) = make_color_dib(w, h, argb);
             let (mask_dc, mask_bmp) = make_mask_dib(w, h, transparent_mask);
             let ii = ICONINFO {
-                fIcon: 0, // cursor
+                fIcon: 0,
                 xHotspot: hotspot.0,
                 yHotspot: hotspot.1,
                 hbmMask: mask_bmp,
@@ -1949,7 +2484,6 @@ mod tests {
             };
             let hicon = CreateIconIndirect(&ii);
             let err = io::Error::last_os_error();
-            // CreateIconIndirect copies the bitmaps; free our sources.
             DeleteObject(color_bmp);
             DeleteDC(color_dc);
             DeleteObject(mask_bmp);
@@ -1961,72 +2495,261 @@ mod tests {
         }
     }
 
-    // ---- custom cursor extraction / fallback -----------------------------
+    // ---- Apple-like timing, velocity-aware hold & mid-shrink re-inflation
 
     #[test]
-    fn custom_alpha_cursor_is_extracted_as_premultiplied_bitmap() {
-        let (w, h) = (8u32, 8u32);
-        let mut argb = vec![0u32; (w * h) as usize];
-        argb[0] = 0xFFFF_0000; // opaque red
-        argb[1] = 0x8010_2030; // semi-transparent custom color
-        argb[8] = 0xFF00_FF00; // opaque green (row 1, col 0)
-        // Mask is all zero (opaque); the alpha channel must win.
-        let mask = vec![false; (w * h) as usize];
-        let cur = custom_cursor(w, h, (2, 5), &argb, &mask);
+    fn apple_like_timeline_grow_hold_shrink_curves() {
+        assert_eq!(DEFAULT_GROW_MS, 150.0);
+        assert_eq!(DEFAULT_HOLD_MS, 600.0);
+        assert_eq!(DEFAULT_SHRINK_MS, 280.0);
 
-        let img = unsafe { snapshot_cursor(cur.handle) }
-            .expect("a custom themed arrow cursor must snapshot via GetIconInfo/GetDIBits");
-        match &img {
-            CursorImage::Bitmap {
-                width,
-                height,
-                hotspot_x,
-                hotspot_y,
-                pixels,
-            } => {
-                assert_eq!((*width, *height), (w, h));
-                assert_eq!((*hotspot_x, *hotspot_y), (2, 5));
-                assert_eq!(pixels.len(), (w * h) as usize);
-                assert_eq!(pixels[0], premultiply(0xFFFF_0000));
-                assert_eq!(pixels[1], premultiply(0x8010_2030));
-                assert_eq!(pixels[8], premultiply(0xFF00_FF00));
-                assert_eq!(pixels[2], 0, "untouched pixels are transparent");
-                assert!(pixels[1] >> 24 == 0x80);
-                assert!(red(pixels[1]) <= alpha(pixels[1]));
+        let max = 3.5f32;
+        let mut tl = PopTimeline::new(max, DEFAULT_GROW_MS, DEFAULT_HOLD_MS, DEFAULT_SHRINK_MS, 390.0);
+
+        // Grow: snappy cubic ease-out, monotonic, cushions into peak.
+        let mut prev = 1.0;
+        let mut t = 0.0;
+        while t < DEFAULT_GROW_MS {
+            let s = tl.advance(5.0).unwrap();
+            assert!(s >= prev - 1e-6, "grow reversed at t={t}");
+            if (t + 5.0 - 75.0).abs() < 0.1 {
+                assert!(s > 1.0 + (max - 1.0) * 0.8, "cubic ease-out should be fast ({s})");
             }
-            other => panic!("expected bitmap snapshot, got {other:?}"),
+            prev = s;
+            t += 5.0;
         }
-        assert!(!img.is_empty());
+        assert!((prev - max).abs() < 1e-4, "must land at max_scale ({prev})");
 
-        // Full handle-resolution path must also return the bitmap, never the
-        // built-in vector arrow (the regression reported with custom themes).
-        let resolved = unsafe { cursor_image_from_handle(cur.handle) };
-        assert!(
-            matches!(resolved, CursorImage::Bitmap { .. }),
-            "custom cursor must not be short-circuited to the vector arrow: {resolved:?}"
-        );
-        assert_eq!(resolved, img);
+        // Hold: steady at max_scale for 600 ms.
+        for _ in 0..59 {
+            let s = tl.advance(10.0).unwrap();
+            assert!((s - max).abs() < 1e-5);
+        }
+        assert!((tl.advance(9.0).unwrap() - max).abs() < 1e-5);
+
+        // Shrink: 280 ms calm critically damped glide back to 1.0x.
+        let first_shrink = tl.advance(2.0).unwrap();
+        assert!(max - first_shrink < (max - 1.0) * 0.01, "soft departure from hold");
+        let mut prev = first_shrink;
+        let mut shrunk = 1.0;
+        while shrunk < DEFAULT_SHRINK_MS - 10.0 {
+            let s = tl.advance(10.0).unwrap();
+            assert!(s <= prev + 1e-5, "shrink must not bounce");
+            assert!(s >= 1.0 - 1e-5, "shrink must not overshoot");
+            prev = s;
+            shrunk += 10.0;
+        }
+        assert!(prev < 1.05, "nearly settled near end ({prev})");
+        assert!(tl.advance(20.0).is_none(), "finishes cleanly");
+        assert!(tl.is_done());
     }
 
     #[test]
-    fn legacy_cursor_without_alpha_channel_uses_and_mask_transparency() {
-        // 24bpp color bitmap (legacy .cur / many custom themes): there is no
-        // alpha channel, so transparency comes from the 1bpp AND mask. This
-        // exercises the real GetDIBits + read_and_mask path on handmade DIBs.
+    fn velocity_aware_hold_refreshes_on_motion_and_drains_when_slow() {
+        let mut tl = PopTimeline::new(3.5, 150.0, 600.0, 280.0, 400.0);
+        assert!((tl.advance(150.0).unwrap() - 3.5).abs() < 1e-4);
+        assert!((tl.advance(400.0).unwrap() - 3.5).abs() < 1e-4);
+        // Active hand movement refreshes hold back to 600 ms.
+        tl.notify_motion_speed(650.0);
+        // Advance 450 ms (> remaining 200 ms without refresh) -> still holding!
+        assert!((tl.advance(450.0).unwrap() - 3.5).abs() < 1e-4);
+        assert!(!tl.is_shrinking());
+
+        // Slow motion below threshold must NOT refresh the timer.
+        tl.notify_motion_speed(150.0);
+        // Remaining 150 ms drains and transitions cleanly into Shrink.
+        let s = tl.advance(200.0).unwrap();
+        assert!(tl.is_shrinking());
+        assert!(s < 3.5);
+    }
+
+    #[test]
+    fn mid_shrink_reinflation_grows_smoothly_from_current_scale_without_snapping() {
+        let mut tl = PopTimeline::new(3.5, 150.0, 600.0, 280.0, 390.0);
+        tl.advance(150.0); // grow
+        tl.advance(600.0); // hold
+        let mid_scale = tl.advance(100.0).unwrap(); // mid-shrink
+        assert!(tl.is_shrinking());
+        assert!(mid_scale > 1.2 && mid_scale < 3.3, "mid_scale={mid_scale}");
+
+        assert!(tl.reinflate());
+        match tl.phase() {
+            PopPhase::Grow {
+                start_scale,
+                duration_ms,
+                elapsed_ms,
+            } => {
+                assert!((start_scale - mid_scale).abs() < 1e-6);
+                assert!(duration_ms < 150.0 && duration_ms >= 25.0);
+                assert_eq!(elapsed_ms, 0.0);
+            }
+            other => panic!("expected Grow after reinflate, got {other:?}"),
+        }
+
+        // First step after reinflate never snaps back down to 1.0x.
+        let s1 = tl.advance(5.0).unwrap();
+        assert!(s1 >= mid_scale, "reinflate dropped from {mid_scale} to {s1}");
+        // Reaches peak cleanly and re-enters hold.
+        let peak = tl.advance(200.0).unwrap();
+        assert!((peak - 3.5).abs() < 1e-4);
+        assert!(matches!(tl.phase(), PopPhase::Hold { .. }));
+    }
+
+    // ---- Premultiplied bicubic resampling & clamping ----------------------
+
+    #[test]
+    fn bicubic_upscale_preserves_premultiplied_alpha_and_clamps_ringing() {
+        // Solid semi-transparent color stays exact.
+        let solid = pack(128.0, 100.0, 60.0, 30.0);
+        let out_solid = resize_bicubic(&vec![solid; 16], 4, 4, 14, 14);
+        for &px in &out_solid {
+            assert_eq!(px, solid);
+        }
+
+        // High-contrast step edge (opaque white / opaque black / transparent):
+        // clamped bicubic must produce zero ringing overshoot and preserve R,G,B <= A.
+        let mut src = vec![0u32; 8 * 8];
+        for y in 0..8 {
+            for x in 0..4 {
+                src[y * 8 + x] = if y < 4 { 0xFFFF_FFFF } else { 0xFF00_0000 };
+            }
+        }
+        let mut dst = vec![0u32; 28 * 28];
+        resize_bicubic_into(&src, 8, 8, &mut dst, 28, 0, 0, 28, 28, 3.5, 3.5, 0.0, 0.0);
+        for &px in &dst {
+            assert!(
+                red(px) <= alpha(px) && green(px) <= alpha(px) && blue(px) <= alpha(px),
+                "premultiplied invariant violated: {px:#010x}"
+            );
+        }
+        // Far right transparent region stays completely transparent (zero bleed).
+        for y in 0..28 {
+            assert_eq!(dst[y * 28 + 27], 0, "unexpected bleed at row {y}");
+        }
+        // Reusing the same caller buffer writes cleanly with zero stale pixels.
+        dst.fill(0xDEAD_BEEF);
+        resize_bicubic_into(&src, 8, 8, &mut dst, 28, 0, 0, 28, 28, 3.5, 3.5, 0.0, 0.0);
+        assert_eq!(dst[27], 0);
+    }
+
+    #[test]
+    fn area_downscale_averages_premultiplied_pixels() {
+        let src = vec![0xFFFF_FFFFu32, 0xFFFF_FFFF, 0, 0];
+        let out = resize_area(&src, 2, 2, 1, 1);
+        let p = out[0];
+        assert_eq!((alpha(p), red(p), green(p), blue(p)), (128, 128, 128, 128));
+    }
+
+    // ---- Opt-in alpha-derived drop shadow ---------------------------------
+
+    #[test]
+    fn drop_shadow_passthrough_vs_alpha_derived_composite() {
+        // Off: zero padding, zero overhead.
+        let off = ShadowLayout::for_scale(false, 3.5);
+        assert_eq!(off, ShadowLayout::default());
+
+        // On: padded box around an arbitrary circular/square non-arrow silhouette.
+        let layout = ShadowLayout::for_scale(true, 2.0);
+        assert!(layout.pad_l > 0 && layout.pad_t > 0 && layout.pad_r > 0 && layout.pad_b > 0);
+        let (cur_w, cur_h) = (10u32, 10u32);
+        let fw = cur_w + layout.pad_l + layout.pad_r;
+        let fh = cur_h + layout.pad_t + layout.pad_b;
+        let mut dst = vec![0u32; (fw * fh) as usize];
+        for y in 0..cur_h {
+            for x in 0..cur_w {
+                dst[(layout.pad_t + y) as usize * fw as usize + (layout.pad_l + x) as usize] =
+                    0xFFFF_0000; // opaque red square
+            }
+        }
+        let mut scratch = ShadowScratch::empty();
+        scratch.ensure_len((fw * fh) as usize);
+        composite_alpha_drop_shadow(
+            &mut dst,
+            fw,
+            fw,
+            fh,
+            layout.pad_l,
+            layout.pad_t,
+            cur_w,
+            cur_h,
+            layout,
+            0.34,
+            &mut scratch.buf_a,
+            &mut scratch.buf_b,
+        );
+
+        // Opaque cursor center stays pure opaque red.
+        let center = dst[(layout.pad_t + 5) as usize * fw as usize + (layout.pad_l + 5) as usize];
+        assert_eq!(center, 0xFFFF_0000);
+
+        // Below the cursor (offset +y), a soft black shadow appears (RGB=0, A>0).
+        let below = dst[(layout.pad_t + cur_h + 1) as usize * fw as usize + (layout.pad_l + 5) as usize];
+        assert!(alpha(below) > 0, "expected shadow alpha below cursor");
+        assert_eq!((red(below), green(below), blue(below)), (0, 0, 0));
+
+        // Outer border stays clear (no hard clipping).
+        assert_eq!(alpha(dst[0]), 0);
+        for &px in &dst {
+            assert!(red(px) <= alpha(px) && green(px) <= alpha(px) && blue(px) <= alpha(px));
+        }
+    }
+
+    // ---- Subpixel hotspot invariance --------------------------------------
+
+    #[test]
+    fn subpixel_hotspot_invariance_across_scales_dpis_and_shadow() {
+        for &sys_dpi in &[96u32, 120, 144] {
+            for &mon_dpi in &[96u32, 144, 192] {
+                let (bw, bh, hx, hy) = scaled_base_for_dpi(32, 32, 7.0, 3.0, sys_dpi, mon_dpi);
+                for &scale in &[1.0f32, 1.75, 2.5, 3.5, 5.0] {
+                    for &shadow_on in &[false, true] {
+                        let sh = ShadowLayout::for_scale(shadow_on, scale);
+                        let cap_w = ((bw as f32 * scale).ceil() as u32 + 1) + sh.pad_l + sh.pad_r;
+                        let cap_h = ((bh as f32 * scale).ceil() as u32 + 1) + sh.pad_t + sh.pad_b;
+                        let p = compute_placement(bw, bh, hx, hy, scale, sh, cap_w, cap_h);
+                        assert!(p.sub_x >= -0.5001 && p.sub_x <= 0.5001);
+                        assert!(p.sub_y >= -0.5001 && p.sub_y <= 0.5001);
+
+                        // Mapped hotspot position in screen coords must equal live pointer (pt).
+                        let (pt_x, pt_y) = (-1920 + 500, -1080 + 300);
+                        let (dst_x, dst_y) =
+                            overlay_origin_for(pt_x, pt_y, p.win_hx, p.win_hy, sh.pad_l, sh.pad_t);
+                        let mapped_x = dst_x as f32 + sh.pad_l as f32 + (hx + 0.5) * scale - 0.5 + p.sub_x;
+                        let mapped_y = dst_y as f32 + sh.pad_t as f32 + (hy + 0.5) * scale - 0.5 + p.sub_y;
+                        assert!((mapped_x - pt_x as f32).abs() < 1e-3);
+                        assert!((mapped_y - pt_y as f32).abs() < 1e-3);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Cursor-agnostic capture, monochrome, .cur selector & filters -----
+
+    #[test]
+    fn custom_alpha_and_legacy_and_mask_cursors_capture_natively() {
         let (w, h) = (8u32, 8u32);
         let mut argb = vec![0u32; (w * h) as usize];
-        argb[0] = 0x00FF_0000; // red -> masked off (transparent)
-        argb[1] = 0x0000_FF00; // green -> opaque via AND mask
-        argb[2] = 0x0000_00FF; // blue -> opaque via AND mask
-        argb[8] = 0x00FF_FFFF; // white -> masked off (transparent)
-        let mut mask = vec![false; (w * h) as usize];
-        mask[0] = true;
-        mask[3] = true; // unused pixel masked off too
-        mask[8] = true;
+        argb[0] = 0xFFFF_0000;
+        argb[1] = 0x8010_2030;
+        let mask = vec![false; (w * h) as usize];
+        let cur = custom_cursor(w, h, (2, 5), &argb, &mask);
 
+        let img = unsafe { cursor_image_from_handle(cur.handle) }
+            .expect("custom alpha cursor must capture natively");
+        assert_eq!((img.width, img.height, img.hotspot_x, img.hotspot_y), (w, h, 2, 5));
+        assert_eq!(img.pixels[0], premultiply(0xFFFF_0000));
+        assert_eq!(img.pixels[1], premultiply(0x8010_2030));
+
+        // 24bpp AND-mask cursor.
+        let mut argb24 = vec![0u32; (w * h) as usize];
+        argb24[0] = 0x00FF_0000;
+        argb24[1] = 0x0000_FF00;
+        let mut mask24 = vec![false; (w * h) as usize];
+        mask24[0] = true;
         unsafe {
-            let (color_dc, color_bmp) = make_color_dib_24(w, h, &argb);
-            let (mask_dc, mask_bmp) = make_mask_dib(w, h, &mask);
+            let (color_dc, color_bmp) = make_color_dib_24(w, h, &argb24);
+            let (mask_dc, mask_bmp) = make_mask_dib(w, h, &mask24);
             let ii = ICONINFO {
                 fIcon: 0,
                 xHotspot: 1,
@@ -2034,662 +2757,57 @@ mod tests {
                 hbmMask: mask_bmp,
                 hbmColor: color_bmp,
             };
-            let img = snapshot_icon_info(&ii).expect("AND-mask cursor must snapshot");
+            let img24 = snapshot_icon_info(&ii).expect("24bpp AND-mask cursor must capture");
             DeleteObject(color_bmp);
             DeleteDC(color_dc);
             DeleteObject(mask_bmp);
             DeleteDC(mask_dc);
-
-            match &img {
-                CursorImage::Bitmap {
-                    width,
-                    height,
-                    hotspot_x,
-                    hotspot_y,
-                    pixels,
-                } => {
-                    assert_eq!((*width, *height), (w, h));
-                    assert_eq!((*hotspot_x, *hotspot_y), (1, 3));
-                    assert_eq!(pixels[0], 0, "AND-masked pixel must be transparent");
-                    assert_eq!(pixels[1], 0xFF00_FF00, "green with opaque alpha");
-                    assert_eq!(pixels[2], 0xFF00_00FF, "blue with opaque alpha");
-                    assert_eq!(pixels[8], 0, "row-1 masked pixel must be transparent");
-                    assert_eq!(pixels[3], 0);
-                }
-                other => panic!("expected bitmap snapshot, got {other:?}"),
-            }
-            assert!(!img.is_empty());
-        }
-
-        // 32bpp color bitmap whose alpha bytes are all zero: Windows treats it
-        // as non-alpha and falls back to the AND mask too.
-        let mut zero_alpha = argb.clone();
-        for p in &mut zero_alpha {
-            *p &= 0x00FF_FFFF;
-        }
-        unsafe {
-            let (color_dc, color_bmp) = make_color_dib(w, h, &zero_alpha);
-            let (mask_dc, mask_bmp) = make_mask_dib(w, h, &mask);
-            let ii = ICONINFO {
-                fIcon: 0,
-                xHotspot: 4,
-                yHotspot: 6,
-                hbmMask: mask_bmp,
-                hbmColor: color_bmp,
-            };
-            let img = snapshot_icon_info(&ii).expect("zero-alpha cursor must use AND mask");
-            DeleteObject(color_bmp);
-            DeleteDC(color_dc);
-            DeleteObject(mask_bmp);
-            DeleteDC(mask_dc);
-            match &img {
-                CursorImage::Bitmap {
-                    hotspot_x,
-                    hotspot_y,
-                    pixels,
-                    ..
-                } => {
-                    assert_eq!((*hotspot_x, *hotspot_y), (4, 6));
-                    assert_eq!(pixels[0], 0);
-                    assert_eq!(pixels[1], 0xFF00_FF00);
-                    assert_eq!(pixels[2], 0xFF00_00FF);
-                    assert_eq!(pixels[8], 0);
-                }
-                other => panic!("expected bitmap snapshot, got {other:?}"),
-            }
+            assert_eq!(img24.pixels[0], 0);
+            assert_eq!(img24.pixels[1], 0xFF00_FF00);
         }
     }
 
     #[test]
-    fn fully_transparent_cursor_falls_back_to_vector_arrow() {
-        // A cursor whose extracted bitmap is empty (all alpha zero + all AND
-        // mask bits transparent) must fall back instead of showing nothing.
-        // CreateIconIndirect stores the inverse of the supplied 1bpp mask
-        // (1 = transparent in the stored AND mask), so an all-zero supplied
-        // mask produces an all-transparent cursor.
-        let (w, h) = (8u32, 8u32);
-        let argb = vec![0u32; (w * h) as usize];
-        let mask = vec![false; (w * h) as usize];
-        let cur = custom_cursor(w, h, (0, 0), &argb, &mask);
+    fn monochrome_cursor_and_cur_frame_selection_are_cursor_agnostic() {
+        let and_mask = [false, false, true, true];
+        let xor_mask = [false, true, false, true];
+        let img = build_monochrome_cursor_bitmap(2, 2, 0, 1, &and_mask, &xor_mask).unwrap();
+        assert_eq!(
+            img.pixels,
+            vec![0xFF00_0000, 0xFFFF_FFFF, 0x0000_0000, 0xFFFF_FFFF]
+        );
 
-        let snapshot = unsafe { snapshot_cursor(cur.handle) }.expect("snapshot still succeeds");
-        assert!(snapshot.is_empty(), "all-transparent pixels are an empty image");
-
-        let resolved = unsafe { cursor_image_from_handle(cur.handle) };
-        match resolved {
-            CursorImage::VectorArrow {
-                base_w,
-                base_h,
-                hotspot_x,
-                hotspot_y,
-            } => {
-                assert_eq!((base_w, base_h), (w, h), "fallback matches cursor size");
-                let expect = CursorImage::vector_arrow(w, h);
-                assert_eq!((hotspot_x, hotspot_y), expect.hotspot());
-            }
-            other => panic!("empty cursor must fall back to VectorArrow, got {other:?}"),
+        // Build synthetic .cur header with 32, 64, and 128 px square entries.
+        let mut hdr = vec![0u8, 0, 2, 0, 3, 0];
+        for sz in [32u8, 64, 128] {
+            hdr.extend_from_slice(&[sz, sz, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 54, 0, 0, 0]);
         }
+        assert_eq!(pick_best_cur_frame(&hdr, 32, 96), Some((128, 128)));
+        assert_eq!(pick_best_cur_frame(&hdr, 32, 60), Some((64, 64)));
+        assert_eq!(pick_best_cur_frame(&hdr, 128, 256), None);
+
+        // Single 32x32 frame never returns a GDI-upscaled size.
+        let mut single = vec![0u8, 0, 2, 0, 1, 0];
+        single.extend_from_slice(&[32, 32, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 22, 0, 0, 0]);
+        assert_eq!(pick_best_cur_frame(&single, 32, 112), None);
     }
 
     #[test]
-    fn standard_arrow_handle_resolves_to_bitmap_not_vector_shortcut() {
-        // Regression: a custom Windows cursor scheme can resolve
-        // LoadCursorW(NULL, IDC_ARROW) to the themed artwork. The handle must
-        // be snapshotted like any other cursor, not short-circuited on handle
-        // equality with IDC_ARROW.
+    fn empty_or_null_cursor_returns_none_with_no_hardcoded_arrow() {
+        assert!(unsafe { cursor_image_from_handle(null_mut()) }.is_none());
+        let empty = custom_cursor(8, 8, (0, 0), &[0u32; 64], &[false; 64]);
+        assert!(unsafe { cursor_image_from_handle(empty.handle) }.is_none());
+    }
+
+    #[test]
+    fn standard_arrow_handle_captures_active_theme_bitmap() {
         unsafe {
             let arrow = LoadCursorW(null_mut(), IDC_ARROW);
             assert!(!arrow.is_null());
-            let snapshot = snapshot_cursor(arrow)
-                .expect("the active system arrow should be capturable via GetIconInfo/GetDIBits");
-            assert!(!snapshot.is_empty());
-            let resolved = cursor_image_from_handle(arrow);
-            assert!(
-                matches!(resolved, CursorImage::Bitmap { .. }),
-                "IDC_ARROW handle must yield its bitmap snapshot, got {resolved:?}"
-            );
-            assert_eq!(resolved, snapshot);
+            let img = cursor_image_from_handle(arrow).expect("live arrow must capture natively");
+            assert!(!img.is_empty());
+            assert!(img.width > 0 && img.height > 0);
         }
-    }
-
-    #[test]
-    fn unreadable_cursor_falls_back_to_default_vector_arrow() {
-        // Null/invalid handle: capture fails, fallback is the 32x32 vector.
-        let resolved = unsafe { cursor_image_from_handle(null_mut()) };
-        match resolved {
-            CursorImage::VectorArrow {
-                base_w,
-                base_h,
-                hotspot_x,
-                hotspot_y,
-            } => {
-                assert_eq!((base_w, base_h), (32, 32));
-                let expect = CursorImage::fallback_arrow();
-                assert_eq!((hotspot_x, hotspot_y), expect.hotspot());
-            }
-            other => panic!("unreadable cursor must fall back to VectorArrow, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn build_cursor_bitmap_handles_alpha_24bit_and_mismatches() {
-        // 32bpp with alpha: premultiplied, mask ignored.
-        let raw = [0x80FF_FFFFu32, 0x0000_0000, 0xFFFF_0000, 0x7F00_00FF];
-        let mask = [true, true, true, true];
-        match build_cursor_bitmap(2, 2, 32, 4, 6, &raw, Some(&mask)).unwrap() {
-            CursorImage::Bitmap {
-                width,
-                height,
-                hotspot_x,
-                hotspot_y,
-                pixels,
-            } => {
-                assert_eq!((width, height), (2, 2));
-                assert_eq!((hotspot_x, hotspot_y), (4, 6));
-                let expected: Vec<u32> = raw.iter().map(|&p| premultiply(p)).collect();
-                assert_eq!(pixels, expected);
-                assert_eq!(pixels[0], premultiply(0x80FF_FFFF));
-                assert_eq!(pixels[1], 0);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-
-        // 24bpp (no alpha channel possible): AND mask supplies transparency.
-        let raw24 = [0x0011_2233u32, 0x0044_5566, 0x0077_8899, 0x00AA_BBCC];
-        let mask24 = [true, false, false, true];
-        match build_cursor_bitmap(2, 2, 24, 0, 0, &raw24, Some(&mask24)).unwrap() {
-            CursorImage::Bitmap { pixels, .. } => {
-                assert_eq!(pixels, vec![0, 0xFF44_5566, 0xFF77_8899, 0]);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-
-        // 32bpp with all-zero alpha also uses the AND mask.
-        match build_cursor_bitmap(2, 2, 32, 0, 0, &raw24, Some(&mask24)).unwrap() {
-            CursorImage::Bitmap { pixels, .. } => {
-                assert_eq!(pixels, vec![0, 0xFF44_5566, 0xFF77_8899, 0]);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-
-        // Mask-based transparency requires a mask of the right length.
-        assert!(build_cursor_bitmap(2, 2, 24, 0, 0, &raw24, None).is_none());
-        assert!(build_cursor_bitmap(2, 2, 24, 0, 0, &raw24, Some(&[true; 3])).is_none());
-        // Buffer too small / zero dimensions / alpha cursor does not need mask.
-        assert!(build_cursor_bitmap(2, 2, 32, 0, 0, &raw[..3], None).is_none());
-        assert!(build_cursor_bitmap(0, 2, 32, 0, 0, &[], None).is_none());
-        assert!(build_cursor_bitmap(2, 2, 32, 0, 0, &raw, None).is_some());
-    }
-
-    #[test]
-    fn alpha_channel_detection_and_empty_image_predicate() {
-        assert!(uses_alpha_channel(32, &[0x0000_0000, 0x0100_0000]));
-        assert!(!uses_alpha_channel(32, &[0x0000_0000, 0x00FF_FFFF]));
-        assert!(
-            !uses_alpha_channel(24, &[0xFF00_0000]),
-            "24bpp has no alpha channel"
-        );
-
-        let empty = build_cursor_bitmap(2, 1, 32, 0, 0, &[0, 0], Some(&[true, true])).unwrap();
-        assert!(empty.is_empty());
-        let non_empty = build_cursor_bitmap(2, 1, 32, 0, 0, &[0, 0xFF00_0000], None).unwrap();
-        assert!(!non_empty.is_empty());
-        assert!(
-            !CursorImage::fallback_arrow().is_empty(),
-            "vector arrow is always drawable"
-        );
-    }
-
-    #[test]
-    fn premultiply_handles_zero_opaque_and_partial_alpha() {
-        assert_eq!(premultiply(0x0000_0000), 0);
-        assert_eq!(premultiply(0x00FF_FFFF), 0, "alpha 0 must zero all channels");
-        assert_eq!(premultiply(0xFFFF_FFFF), 0xFFFF_FFFF, "opaque passes through");
-        // Alpha 128, RGB 255 -> premultiplied channel = round(255 * 128 / 255) = 128.
-        let c = (255u32 * 128 + 127) / 255;
-        assert_eq!(
-            premultiply((128 << 24) | 0x00FF_FFFF),
-            (128 << 24) | (c << 16) | (c << 8) | c
-        );
-        // Premultiplied channels must never exceed alpha.
-        for a in [0u32, 1, 37, 128, 254, 255] {
-            for c in [0u32, 10, 128, 255] {
-                let p = premultiply((a << 24) | (c << 16) | (c << 8) | c);
-                assert!(red(p) <= alpha(p) && green(p) <= alpha(p) && blue(p) <= alpha(p));
-            }
-        }
-    }
-
-    #[test]
-    fn bilinear_identity_returns_input_unchanged() {
-        let src = vec![0x1122_3344u32, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
-        let out = resize_bilinear(&src, 2, 2, 2, 2);
-        assert_eq!(out, src);
-    }
-
-    #[test]
-    fn bilinear_upscale_keeps_solid_color_and_premultiplied_validity() {
-        // 2x2 semi-transparent solid (premultiplied): a=128, rgb=100 each.
-        let p = pack(128.0, 100.0, 100.0, 100.0);
-        let src = vec![p; 4];
-        let out = resize_bilinear(&src, 2, 2, 8, 8);
-        assert_eq!(out.len(), 64);
-        for &px in &out {
-            assert_eq!(px, p, "solid color must survive bilinear upscale exactly");
-        }
-    }
-
-    #[test]
-    fn bilinear_upscale_does_not_bleed_color_from_transparent_pixels() {
-        // Left column opaque red, right column fully transparent.
-        let src = vec![0xFFFF_0000u32, 0x0000_0000, 0xFFFF_0000, 0x0000_0000];
-        let out = resize_bilinear(&src, 2, 2, 6, 2);
-        for (i, &px) in out.iter().enumerate() {
-            let x = i % 6;
-            // Red must never exceed alpha (premultiplied invariant).
-            assert!(red(px) <= alpha(px), "x={x} px={px:#010x}");
-            if x >= 4 {
-                // Fully inside the transparent column.
-                assert_eq!(px, 0, "transparent region must stay transparent at x={x}");
-            }
-        }
-        // Near the opaque side the red should be strong and still valid.
-        assert!(alpha(out[1]) > 150 && red(out[1]) > 150);
-    }
-
-    #[test]
-    fn area_downscale_averages_premultiplied_pixels() {
-        // 2x2: two opaque whites, two transparent -> 1x1 half-alpha white.
-        let src = vec![0xFFFF_FFFFu32, 0xFFFF_FFFF, 0, 0];
-        let out = resize_area(&src, 2, 2, 1, 1);
-        assert_eq!(out.len(), 1);
-        let p = out[0];
-        assert_eq!(alpha(p), 128);
-        assert_eq!(red(p), 128);
-        assert_eq!(green(p), 128);
-        assert_eq!(blue(p), 128);
-    }
-
-    #[test]
-    fn area_downscale_of_solid_color_is_exact() {
-        let p = pack(200.0, 50.0, 100.0, 150.0);
-        let src = vec![p; 16 * 16];
-        let out = resize_area(&src, 16, 16, 5, 5);
-        assert_eq!(out.len(), 25);
-        for &px in &out {
-            // Allow +-1 rounding from float weights.
-            assert!((alpha(px) as i32 - 200).abs() <= 1, "{px:#010x}");
-            assert!((red(px) as i32 - 50).abs() <= 1, "{px:#010x}");
-            assert!((green(px) as i32 - 100).abs() <= 1, "{px:#010x}");
-            assert!((blue(px) as i32 - 150).abs() <= 1, "{px:#010x}");
-        }
-    }
-
-    #[test]
-    fn vector_arrow_is_never_a_black_box() {
-        let (w, h) = (112u32, 112u32);
-        let px = render_vector_arrow(w, h);
-        assert_eq!(px.len(), (w * h) as usize);
-
-        let at = |x: u32, y: u32| px[(y * w + x) as usize];
-
-        // The arrow's tip lives in the top-left corner, so its anti-aliased
-        // outline may bleed into pixel (0,0) at small sizes â€” but only
-        // lightly. The other three corners must be fully transparent.
-        assert!(alpha(at(0, 0)) < 128, "tip pixel too heavy: {}", alpha(at(0, 0)));
-        assert_eq!(alpha(at(w - 1, 0)), 0);
-        assert_eq!(alpha(at(0, h - 1)), 0);
-        assert_eq!(alpha(at(w - 1, h - 1)), 0);
-
-        let mut opaque_white = 0usize;
-        let mut opaque_dark = 0usize;
-        let mut transparent = 0usize;
-        let mut semi = 0usize;
-        for &p in &px {
-            assert!(red(p) <= alpha(p) && green(p) <= alpha(p) && blue(p) <= alpha(p));
-            match alpha(p) {
-                0 => transparent += 1,
-                255 => {
-                    if red(p) > 230 && green(p) > 230 && blue(p) > 230 {
-                        opaque_white += 1;
-                    } else if red(p) < 60 && green(p) < 60 && blue(p) < 60 {
-                        opaque_dark += 1;
-                    }
-                }
-                _ => semi += 1,
-            }
-        }
-        let total = (w * h) as usize;
-        assert!(transparent > total / 2, "arrow must mostly be transparent background");
-        assert!(opaque_white > total / 20, "arrow body must be white ({opaque_white})");
-        assert!(opaque_dark > 50, "arrow must have a dark outline ({opaque_dark})");
-        assert!(semi > 50, "edges must be anti-aliased ({semi})");
-        assert!(
-            opaque_dark < opaque_white,
-            "outline must be thinner than the fill ({opaque_dark} vs {opaque_white})"
-        );
-
-        // Interior of the arrow body (unit ~ (4, 10)) is opaque white.
-        // unit -> px: 4/32*112 = 14, 10/32*112 = 35.
-        let body = at(14, 35);
-        assert_eq!(alpha(body), 255);
-        assert!(red(body) > 245 && green(body) > 245 && blue(body) > 245);
-
-        // The tip sits near unit (1,1) -> px (3.5, 3.5), so it must be present.
-        let tip = at(3, 3);
-        assert!(alpha(tip) > 100, "arrow tip must be drawn at its hotspot");
-    }
-
-    #[test]
-    fn vector_arrow_scales_without_losing_transparency() {
-        // Small (32 px) and large (256 px) renders keep the same silhouette.
-        for size in [32u32, 64, 112, 256] {
-            let px = render_vector_arrow(size, size);
-            let a = |x: u32, y: u32| alpha(px[(y * size + x) as usize]);
-            // Top-left holds the tip; the rest of the canvas must be clear.
-            assert!(a(0, 0) < 128, "size {size}: tip pixel {}", a(0, 0));
-            assert_eq!(a(size - 1, 0), 0, "size {size}");
-            assert_eq!(a(0, size - 1), 0, "size {size}");
-            assert_eq!(a(size - 1, size - 1), 0, "size {size}");
-            // Tip is opaque around unit (1,1).
-            let tx = ((1.0 / 32.0) * size as f32).round() as u32;
-            let ty = tx;
-            assert!(a(tx, ty) > 100, "size {size}: tip alpha {}", a(tx, ty));
-        }
-    }
-
-    #[test]
-    fn area_downscale_of_pre_rendered_arrow_keeps_transparent_corners() {
-        let hi = render_vector_arrow(112, 112);
-        for size in [32u32, 48, 80, 112] {
-            let small = resize_area(&hi, 112, 112, size, size);
-            let a = |x: u32, y: u32| alpha(small[(y * size + x) as usize]);
-            assert!(a(0, 0) < 128, "size {size}: tip pixel {}", a(0, 0));
-            assert_eq!(a(size - 1, 0), 0, "size {size}");
-            assert_eq!(a(0, size - 1), 0, "size {size}");
-            assert_eq!(a(size - 1, size - 1), 0, "size {size}");
-        }
-    }
-
-    #[test]
-    fn scale_timeline_grows_holds_and_shrinks_monotonically() {
-        let max = 3.5f32;
-        let hold = 100.0f32;
-        let total = GROW_MS + hold + SHRINK_MS;
-
-        // Starts at 1.0x.
-        let s0 = scale_at(0.0, max, hold).unwrap();
-        assert!((s0 - 1.0).abs() < 1e-6);
-
-        // Grow phase: ease-out, monotonic up to max_scale.
-        let mut prev = s0;
-        let mut t = 0.0;
-        while t < GROW_MS {
-            let s = scale_at(t, max, hold).unwrap();
-            assert!(s >= prev - 1e-6, "grow must not go backwards at t={t}");
-            prev = s;
-            t += 5.0;
-        }
-        assert!((scale_at(GROW_MS, max, hold).unwrap() - max).abs() < 1e-5);
-
-        // Ease-out: halfway through growth we are past the linear midpoint.
-        let half = scale_at(GROW_MS / 2.0, max, hold).unwrap();
-        assert!(half > 1.0 + (max - 1.0) * 0.5, "grow must ease out ({half})");
-
-        // Hold: flat at max_scale.
-        assert!((scale_at(GROW_MS + 1.0, max, hold).unwrap() - max).abs() < 1e-5);
-        assert!((scale_at(GROW_MS + hold / 2.0, max, hold).unwrap() - max).abs() < 1e-5);
-        assert!((scale_at(GROW_MS + hold - 0.001, max, hold).unwrap() - max).abs() < 1e-3);
-
-        // Shrink: starts with zero velocity (eases in), can't snap on the
-        // first frame, then springs down and settles softly onto 1.0x.
-        let shrink_start = GROW_MS + hold;
-        let quarter = scale_at(shrink_start + SHRINK_MS * 0.25, max, hold).unwrap();
-        let expected = max - (max - 1.0) * spring_ease(0.25);
-        assert!((quarter - expected).abs() < 1e-4, "{quarter} vs {expected}");
-        let tiny = scale_at(shrink_start + SHRINK_MS * 0.02, max, hold).unwrap();
-        assert!(
-            max - tiny < (max - 1.0) * 0.01,
-            "shrink must start with ~zero velocity ({tiny})"
-        );
-
-        let mut prev = max;
-        let mut t = shrink_start + 1.0;
-        while t < total {
-            let s = scale_at(t, max, hold).unwrap();
-            assert!(s <= prev + 1e-5, "shrink must not go backwards at t={t}");
-            assert!(s >= 1.0 - 1e-5);
-            prev = s;
-            t += 5.0;
-        }
-
-        // Nearly settled just before the end; finished exactly at `total`.
-        assert!(scale_at(total - 1.0, max, hold).unwrap() < 1.0015);
-        assert!(scale_at(total, max, hold).is_none());
-        assert!(scale_at(total + 50.0, max, hold).is_none());
-        assert!(scale_at(-1.0, max, hold).is_none());
-    }
-
-    #[test]
-    fn spring_ease_starts_crisply_and_lands_without_snap() {
-        assert_eq!(spring_ease(0.0), 0.0);
-        assert_eq!(spring_ease(1.0), 1.0);
-        // Zero initial velocity: almost nothing happens in the first slice.
-        assert!(
-            spring_ease(0.02) < 0.01,
-            "spring must start softly: {}",
-            spring_ease(0.02)
-        );
-        // Zero landing velocity: the last slice adds almost nothing, so the
-        // hand-off to hold / destruction never snaps.
-        assert!(
-            1.0 - spring_ease(0.98) < 0.002,
-            "spring must land softly: {}",
-            spring_ease(0.98)
-        );
-        // Crisp acceleration through the middle (well past linear).
-        let mid = spring_ease(0.5);
-        assert!(mid > 0.75 && mid < 0.95, "mid={mid}");
-        // Monotonic, bounded, never overshoots after normalization.
-        let mut prev = 0.0;
-        for i in 0..=1000 {
-            let v = spring_ease(i as f32 / 1000.0);
-            assert!(v >= prev - 1e-6, "spring went backwards at i={i}");
-            assert!((0.0..=1.0).contains(&v), "spring out of range at i={i}: {v}");
-            prev = v;
-        }
-    }
-
-    #[test]
-    fn default_pop_settles_quickly_with_critically_damped_spring() {
-        let hold = crate::config::DEFAULT_HOLD_MS as f32;
-        assert_eq!(crate::config::DEFAULT_HOLD_MS, 100);
-        assert_eq!(crate::config::CONFIG_VERSION, 4);
-        assert!(
-            (105.0..=115.0).contains(&SHRINK_MS),
-            "settle phase must be snappy: {SHRINK_MS} ms"
-        );
-        assert_eq!(SHRINK_MS, 110.0);
-        assert_eq!(GROW_MS + hold + SHRINK_MS, 360.0);
-
-        let max = crate::config::DEFAULT_MAX_SCALE;
-        let shrink_start = GROW_MS + hold;
-
-        // Still at exactly max_scale right up to the end of the 100 ms hold.
-        assert!((scale_at(shrink_start - 0.001, max, hold).unwrap() - max).abs() < 1e-3);
-
-        // Zero initial-velocity jump at the hold -> settle hand-off.
-        let just_started = scale_at(shrink_start + 0.01, max, hold).unwrap();
-        assert!(
-            max - just_started < (max - 1.0) * 0.001,
-            "settle must start with ~zero velocity ({just_started})"
-        );
-
-        // Critically damped settle: monotonic fall, no overshoot below 1.0x,
-        // mostly settled halfway through the 110 ms phase, gone at 360 ms.
-        let mut prev = max;
-        let mut t = shrink_start;
-        while t < shrink_start + SHRINK_MS {
-            let s = scale_at(t, max, hold).unwrap();
-            assert!(s <= prev + 1e-5, "settle must not bounce at t={t}");
-            assert!(s >= 1.0 - 1e-5, "settle must not overshoot at t={t}");
-            prev = s;
-            t += 1.0;
-        }
-        let mid = scale_at(shrink_start + SHRINK_MS / 2.0, max, hold).unwrap();
-        assert!(
-            mid < 1.0 + (max - 1.0) * 0.2,
-            "settle should be mostly done at mid-phase ({mid})"
-        );
-        // The first 60 Hz frame (~16.7 ms into settle) already moves past the
-        // sticky startup but stays a soft ease-in rather than a snap.
-        let first_frame = scale_at(shrink_start + 1000.0 / 60.0, max, hold).unwrap();
-        assert!(
-            first_frame < max && max - first_frame < (max - 1.0) * 0.35,
-            "first settle frame should be crisp, not a snap ({first_frame})"
-        );
-        // No tail float: the last 1% of the phase contributes < 0.001 and the
-        // critically damped curve has no oscillatory tail.
-        assert!(1.0 - spring_ease(0.99) < 0.001, "tail float");
-        assert!(spring_ease(0.9) > 0.99, "must settle fast without float");
-        assert!(scale_at(shrink_start + SHRINK_MS, max, hold).is_none());
-        assert!(scale_at(GROW_MS + hold + SHRINK_MS - 0.001, max, hold).unwrap() - 1.0 < 1e-3);
-    }
-
-    #[test]
-    fn scale_timeline_has_no_snap_at_phase_boundaries() {
-        let max = 3.5f32;
-        let hold = 100.0f32;
-        let total = GROW_MS + hold + SHRINK_MS;
-        // No jump at the very start: after 1 ms the cursor is still ~1.0x.
-        let started = scale_at(1.0, max, hold).unwrap();
-        assert!(started - 1.0 < 0.01, "grow start jumped to {started}");
-        // No jump at the grow -> hold hand-off.
-        let almost_peak = scale_at(GROW_MS - 0.001, max, hold).unwrap();
-        assert!((almost_peak - max).abs() < 1e-3, "grow end {almost_peak}");
-        // No jump at the hold -> settle hand-off.
-        let shrink_start = GROW_MS + hold;
-        let just_shrinking = scale_at(shrink_start + 0.001, max, hold).unwrap();
-        assert!((just_shrinking - max).abs() < 1e-3, "shrink start {just_shrinking}");
-        // No jump into the final 1.0x frame / destruction.
-        let almost_done = scale_at(total - 0.001, max, hold).unwrap();
-        assert!(almost_done - 1.0 < 1e-3, "final settle {almost_done}");
-    }
-
-    #[test]
-    fn arrow_only_filter_skips_hand_ibeam_and_other_non_arrow_cursors() {
-        unsafe {
-            let arrow = LoadCursorW(null_mut(), IDC_ARROW);
-            let hand = LoadCursorW(null_mut(), IDC_HAND);
-            let ibeam = LoadCursorW(null_mut(), IDC_IBEAM);
-            let wait = LoadCursorW(null_mut(), IDC_WAIT);
-            assert!(!arrow.is_null() && !hand.is_null() && !ibeam.is_null() && !wait.is_null());
-
-            let kind_arrow = classify_cursor_handle(arrow, arrow, hand, ibeam);
-            let kind_hand = classify_cursor_handle(hand, arrow, hand, ibeam);
-            let kind_ibeam = classify_cursor_handle(ibeam, arrow, hand, ibeam);
-            let kind_wait = classify_cursor_handle(wait, arrow, hand, ibeam);
-            assert_eq!(kind_arrow, CursorKind::Arrow);
-            assert_eq!(kind_hand, CursorKind::Hand);
-            assert_eq!(kind_ibeam, CursorKind::IBeam);
-            assert_eq!(kind_wait, CursorKind::Other);
-
-            // arrow_only_pop = true: only the arrow may pop.
-            assert!(should_pop_cursor(true, kind_arrow));
-            assert!(!should_pop_cursor(true, kind_hand), "IDC_HAND must be skipped");
-            assert!(!should_pop_cursor(true, kind_ibeam), "IDC_IBEAM must be skipped");
-            assert!(!should_pop_cursor(true, kind_wait), "IDC_WAIT must be skipped");
-            assert!(
-                !should_pop_cursor(true, CursorKind::Unavailable),
-                "hidden/unreadable cursor must be skipped"
-            );
-            // Also check the first two directly by claimed kind.
-            assert!(!should_pop_cursor(true, CursorKind::Hand));
-            assert!(!should_pop_cursor(true, CursorKind::IBeam));
-
-            // arrow_only_pop = false: every cursor kind pops again.
-            for kind in [
-                kind_arrow,
-                kind_hand,
-                kind_ibeam,
-                kind_wait,
-                CursorKind::Unavailable,
-            ] {
-                assert!(should_pop_cursor(false, kind), "{kind:?} should pop when filter is off");
-            }
-
-            // Null handle is classified as unavailable.
-            assert_eq!(
-                classify_cursor_handle(null_mut(), arrow, hand, ibeam),
-                CursorKind::Unavailable
-            );
-            // Null reference handles never panic and fall through to Other.
-            assert_eq!(
-                classify_cursor_handle(wait, null_mut(), null_mut(), null_mut()),
-                CursorKind::Other
-            );
-        }
-    }
-
-    #[test]
-    fn vector_arrow_cache_reuses_supersampled_buffer_for_same_dimensions() {
-        let a = cached_vector_arrow(37, 41);
-        let b = cached_vector_arrow(37, 41);
-        assert!(Arc::ptr_eq(&a, &b), "same size must reuse the cached render");
-        assert_eq!(a.len(), 37 * 41);
-
-        // Different dimensions miss and replace the single entry.
-        let c = cached_vector_arrow(43, 47);
-        assert!(!Arc::ptr_eq(&a, &c));
-        assert_eq!(c.len(), 43 * 47);
-        let d = cached_vector_arrow(43, 47);
-        assert!(Arc::ptr_eq(&c, &d));
-
-        // Cached pixels match a direct render, and building a Source for a
-        // vector image shares the cached buffer instead of re-rendering.
-        let (src, mw, mh) = build_source(CursorImage::vector_arrow(10, 10), 4.0);
-        assert_eq!((mw, mh), (40, 40));
-        assert_eq!(src.mode, ScaleMode::DownscaleHiRes);
-        let again = cached_vector_arrow(40, 40);
-        assert!(Arc::ptr_eq(&src.pixels, &again));
-        assert_eq!(*again, render_vector_arrow(40, 40));
-    }
-
-    #[test]
-    fn scale_timeline_handles_zero_hold_and_max_scale_one() {
-        // hold_ms = 0: grow flows straight into shrink without a plateau.
-        let just_after_grow = scale_at(GROW_MS + 1.0, 3.5, 0.0).unwrap();
-        assert!(just_after_grow < 3.5 && just_after_grow > 3.4);
-        assert!(scale_at(GROW_MS + SHRINK_MS, 3.5, 0.0).is_none());
-
-        // max_scale = 1.0: stays at 1.0 for the whole timeline then ends.
-        for t in [0.0, GROW_MS / 2.0, GROW_MS + 10.0, GROW_MS + 100.0 + 50.0] {
-            let s = scale_at(t, 1.0, 100.0).unwrap();
-            assert!((s - 1.0).abs() < 1e-6);
-        }
-        assert!(scale_at(GROW_MS + 100.0 + SHRINK_MS, 1.0, 100.0).is_none());
-    }
-
-    #[test]
-    fn cursor_image_reports_base_size_and_hotspot() {
-        let arrow = CursorImage::fallback_arrow();
-        assert_eq!(arrow.base_size(), (32, 32));
-        assert_eq!(arrow.hotspot(), (1, 1));
-
-        let big = CursorImage::vector_arrow(48, 48);
-        assert_eq!(big.base_size(), (48, 48));
-        // Hotspot scales with the base size: 1/32 of 48 = 1.5 -> 2.
-        assert_eq!(big.hotspot(), (2, 2));
-
-        let bmp = CursorImage::Bitmap {
-            width: 4,
-            height: 6,
-            hotspot_x: 1,
-            hotspot_y: 2,
-            pixels: vec![0; 24],
-        };
-        assert_eq!(bmp.base_size(), (4, 6));
-        assert_eq!(bmp.hotspot(), (1, 2));
     }
 
     #[test]
@@ -2718,15 +2836,11 @@ mod tests {
                 assert_eq!(classify_non_arrow_reason(h, kind), expected_reason);
                 assert!(!should_pop_cursor(true, kind));
             }
-
-            // Custom app cursor handle (not system IDC_ARROW).
             let custom = custom_cursor(4, 4, (0, 0), &[0xFFFF_0000; 16], &[false; 16]);
             let ck = classify_cursor_handle(custom.handle, arrow, hand, ibeam);
             assert_eq!(ck, CursorKind::Other);
             assert_eq!(classify_non_arrow_reason(custom.handle, ck), "custom_or_other");
             assert!(!should_pop_cursor(true, ck));
-
-            // Null, hidden, and CURSOR_SUPPRESSED states must be rejected.
             assert!(!is_cursor_visible(null_mut(), CURSOR_SHOWING));
             assert!(!is_cursor_visible(arrow, 0));
             assert!(!is_cursor_visible(arrow, CURSOR_SHOWING | CURSOR_SUPPRESSED));
@@ -2736,12 +2850,10 @@ mod tests {
 
     #[test]
     fn cursor_transitions_during_active_pop_abort_or_rebase_without_stale_reuse() {
-        // Active pop on arrow: steady frame keeps the snapshot.
         assert_eq!(
             evaluate_transition(true, CursorKind::Arrow, 0xA, 0xA, false, false),
             TransitionAction::Keep
         );
-        // Switching to hand, I-beam, or hidden/unavailable aborts immediately.
         for kind in [
             CursorKind::Hand,
             CursorKind::IBeam,
@@ -2753,7 +2865,6 @@ mod tests {
                 TransitionAction::AbortFiltered
             );
         }
-        // Arrow handle change, monitor crossing, or DPI hop forces rebase.
         assert_eq!(
             evaluate_transition(true, CursorKind::Arrow, 0xC, 0xA, false, false),
             TransitionAction::Rebase
@@ -2766,7 +2877,6 @@ mod tests {
             evaluate_transition(true, CursorKind::Arrow, 0xA, 0xA, false, true),
             TransitionAction::Rebase
         );
-        // Even with arrow_only_pop = false, switching to hand rebases (never stale arrow).
         assert_eq!(
             evaluate_transition(false, CursorKind::Hand, 0xB, 0xA, false, false),
             TransitionAction::Rebase
@@ -2774,37 +2884,43 @@ mod tests {
     }
 
     #[test]
-    fn dpi_scaling_and_negative_multimonitor_origin() {
-        assert_eq!(scaled_base_for_dpi(32, 32, 2, 4, 96, 96), (32, 32, 2.0, 4.0));
-        assert_eq!(scaled_base_for_dpi(32, 32, 2, 4, 96, 144), (48, 48, 3.0, 6.0));
-        let (dw, dh, hx, hy) = scaled_base_for_dpi(48, 48, 3, 6, 144, 96);
-        assert_eq!((dw, dh), (32, 32));
-        assert!((hx - 2.0).abs() < 1e-4 && (hy - 4.0).abs() < 1e-4);
-        assert_eq!(scaled_base_for_dpi(32, 32, 1, 1, 0, 144), (32, 32, 1.0, 1.0));
-
-        // Negative secondary monitor coordinates (left + top).
-        assert_eq!(overlay_origin(-1920, -1080, 2.0, 4.0, 32, 32, 64, 64), (-1924, -1088));
-        // Extreme negative coordinates saturate instead of wrapping.
-        assert_eq!(overlay_origin(i32::MIN, i32::MIN, 5.0, 5.0, 10, 10, 40, 40), (i32::MIN, i32::MIN));
-    }
-
-    #[test]
     fn memory_footprint_does_not_grow_across_repeated_pop_cycles() {
         let src = vec![0xFF80_C0FFu32; 32 * 32];
+        let sh = ShadowLayout::for_scale(true, 3.5);
+        let cap_w = 113 + sh.pad_l + sh.pad_r;
+        let cap_h = 113 + sh.pad_t + sh.pad_b;
         let run_cycle = || {
-            let overlay = Overlay::new(112, 112).expect("overlay DIB creation");
+            let overlay = Overlay::new(cap_w, cap_h).expect("overlay DIB creation");
+            let mut scratch = ShadowScratch::empty();
+            scratch.ensure_len((cap_w as usize) * (cap_h as usize));
             unsafe {
                 let dst = std::slice::from_raw_parts_mut(
                     overlay.bits,
-                    (overlay.cap_w * overlay.cap_h) as usize,
+                    (cap_w as usize) * (cap_h as usize),
                 );
-                resize_bilinear_into(&src, 32, 32, dst, overlay.cap_w, 112, 112);
+                resize_bicubic_into(
+                    &src, 32, 32, dst, cap_w, sh.pad_l, sh.pad_t, 112, 112, 3.5, 3.5, 0.0, 0.0,
+                );
+                composite_alpha_drop_shadow(
+                    dst,
+                    cap_w,
+                    cap_w,
+                    cap_h,
+                    sh.pad_l,
+                    sh.pad_t,
+                    112,
+                    112,
+                    sh,
+                    DEFAULT_SHADOW_OPACITY,
+                    &mut scratch.buf_a,
+                    &mut scratch.buf_b,
+                );
             }
             drop(overlay);
         };
 
         let before = process_memory_bytes().expect("K32GetProcessMemoryInfo");
-        run_cycle(); // warmup (OS/GDI pools)
+        run_cycle();
         let after_warmup = process_memory_bytes().expect("K32GetProcessMemoryInfo");
         for _ in 0..20 {
             run_cycle();
@@ -2821,4 +2937,3 @@ mod tests {
         );
     }
 }
-

@@ -159,6 +159,25 @@ impl ShakeDetector {
     /// Like [`ShakeDetector::push`], but reports which gate rejected the
     /// motion. Used by the `--debug` trace; cheap when logging is off.
     pub fn push_detailed(&mut self, dx: f32, dy: f32, t_ms: u64) -> PushOutcome {
+        if !self.ingest_delta(dx, dy, t_ms) {
+            return PushOutcome::Idle;
+        }
+        self.evaluate_with_reversals(t_ms, self.params.min_reversals, true)
+    }
+
+    /// Shorter burst detector used only while the overlay is shrinking so a
+    /// follow-up shake smoothly re-inflates the cursor without needing 5 full
+    /// swings inside the 280 ms shrink window. Still rejects single flicks
+    /// and slow aiming.
+    pub fn push_reinflate(&mut self, dx: f32, dy: f32, t_ms: u64) -> bool {
+        if !self.ingest_delta(dx, dy, t_ms) {
+            return false;
+        }
+        let needed = self.params.min_reversals.min(2);
+        self.evaluate_with_reversals(t_ms, needed, false) == PushOutcome::Triggered
+    }
+
+    fn ingest_delta(&mut self, dx: f32, dy: f32, t_ms: u64) -> bool {
         // Drop buckets that fell out of the sliding window.
         let cutoff = t_ms.saturating_sub(self.params.window_ms);
         while let Some(front) = self.buckets.front() {
@@ -170,7 +189,7 @@ impl ShakeDetector {
         }
 
         if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
-            return PushOutcome::Idle;
+            return false;
         }
 
         // Accumulate into the open 10 ms bucket only in the same X
@@ -205,22 +224,28 @@ impl ShakeDetector {
                 self.buckets.push_back(Bucket { t_ms, dx, dy });
             }
         }
-
-        self.evaluate(t_ms)
+        true
     }
 
-    fn evaluate(&mut self, now_ms: u64) -> PushOutcome {
-        if let Some(last) = self.last_trigger_ms {
-            let elapsed = now_ms.saturating_sub(last);
-            if elapsed < self.params.cooldown_ms {
-                return PushOutcome::Cooldown {
-                    remaining_ms: self.params.cooldown_ms - elapsed,
-                };
+    fn evaluate_with_reversals(
+        &mut self,
+        now_ms: u64,
+        min_reversals: usize,
+        enforce_cooldown: bool,
+    ) -> PushOutcome {
+        if enforce_cooldown {
+            if let Some(last) = self.last_trigger_ms {
+                let elapsed = now_ms.saturating_sub(last);
+                if elapsed < self.params.cooldown_ms {
+                    return PushOutcome::Cooldown {
+                        remaining_ms: self.params.cooldown_ms - elapsed,
+                    };
+                }
             }
         }
 
         let n = self.buckets.len();
-        let min_segments = self.params.min_reversals + 1;
+        let min_segments = min_reversals + 1;
 
         // Pass 1: cut the window into runs of consecutive same-direction
         // X motion, skipping buckets that move less than `min_step_px`
@@ -345,7 +370,9 @@ impl ShakeDetector {
             };
         }
 
-        self.last_trigger_ms = Some(now_ms);
+        if enforce_cooldown {
+            self.last_trigger_ms = Some(now_ms);
+        }
         self.buckets.clear();
         self.segs.clear();
         PushOutcome::Triggered
@@ -885,5 +912,21 @@ mod tests {
         for w in det.buckets.make_contiguous().windows(2) {
             assert!(w[0].t_ms <= w[1].t_ms, "bucket timestamps must stay monotonic");
         }
+    }
+
+    #[test]
+    fn reinflate_triggers_on_quick_two_reversal_burst_and_ignores_slow_or_single_flick() {
+        let mut det = default_detector();
+        // Single flick back (1 reversal = 2 swings) must not reinflate.
+        assert!(!det.push_reinflate(18.0, 0.0, 100));
+        assert!(!det.push_reinflate(-18.0, 0.0, 112));
+        // Third fast alternating swing (2 reversals) triggers reinflate.
+        assert!(det.push_reinflate(18.0, 0.0, 124));
+
+        // Slow aiming back and forth stays ignored.
+        let mut slow = default_detector();
+        assert!(!slow.push_reinflate(3.0, 0.0, 200));
+        assert!(!slow.push_reinflate(-3.0, 0.0, 212));
+        assert!(!slow.push_reinflate(3.0, 0.0, 224));
     }
 }

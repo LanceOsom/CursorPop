@@ -22,19 +22,26 @@ pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 /// * v2: thresholds sized for realistic 800-1600 DPI wiggles.
 /// * v3: adds `arrow_only_pop` (default `true`); the v1 sensitivity upgrade
 ///   stays scoped to v1 files and is never applied to v2+ files.
-/// * v4: faster post-shake settle (`hold_ms` default 450 -> 100). Legacy
-///   v1-v3 files still holding the exact old default 450 are upgraded in
-///   memory; custom values (and explicit 450 in v4+ files) are preserved.
-pub const CONFIG_VERSION: u32 = 4;
+/// * v4: faster post-shake settle (`hold_ms` default 450 -> 100).
+/// * v5: Apple-like feel (`grow_ms = 150`, `hold_ms = 600` velocity-aware,
+///   `shrink_ms = 280`, plus opt-in `drop_shadow = false`). Legacy v1-v3
+///   default `450` and v4 default `100` migrate to `600` in memory without
+///   rewriting v2-v4 files; custom values (and any explicit v5 value) are
+///   preserved verbatim.
+pub const CONFIG_VERSION: u32 = 5;
 
 pub const DEFAULT_MAX_SCALE: f32 = 3.5;
-pub const DEFAULT_HOLD_MS: u32 = 100;
+pub const DEFAULT_GROW_MS: u32 = 150;
+pub const DEFAULT_HOLD_MS: u32 = 600;
+pub const DEFAULT_SHRINK_MS: u32 = 280;
 pub const DEFAULT_ARROW_ONLY_POP: bool = true;
+pub const DEFAULT_DROP_SHADOW: bool = false;
 pub const DEFAULT_SUPPRESS_GAMES: bool = true;
 
-/// Legacy `hold_ms` default written by v1-v3. Kept only so old configs can
-/// be migrated without clobbering values the user actually customized.
-const LEGACY_DEFAULT_HOLD_MS: u32 = 450;
+/// Legacy `hold_ms` defaults written by v1-v3 (450) and v4 (100). Kept only so
+/// old configs can be upgraded in memory without clobbering customized values.
+const LEGACY_V1_V3_HOLD_MS: u32 = 450;
+const LEGACY_V4_HOLD_MS: u32 = 100;
 
 /// v1 sensitivity defaults, kept only so old config files can be migrated.
 const V1_WINDOW_MS: u32 = 350;
@@ -60,13 +67,20 @@ pub struct Config {
     pub enabled: bool,
     /// Cursor size multiplier at the peak of the animation (1.0 = unchanged).
     pub max_scale: f32,
-    /// How long the enlarged cursor stays at `max_scale` before shrinking.
-    /// Default: 100 ms (crisp, responsive shrink after the shake stops).
+    /// Grow animation duration (ms). Default: 150 ms (cubic ease-out).
+    pub grow_ms: u32,
+    /// How long the enlarged cursor holds at `max_scale` after shake energy
+    /// subsides before shrinking back (ms). Default: 600 ms (Apple-like).
     pub hold_ms: u32,
+    /// Shrink animation duration (ms). Default: 280 ms (critically damped).
+    pub shrink_ms: u32,
     /// Only pop while the active cursor is the arrow. When `true`, link hands,
     /// text I-beams, wait/appstarting, resize/crosshair and any other custom
     /// non-arrow cursor skip the pop instead of being enlarged.
     pub arrow_only_pop: bool,
+    /// Opt-in alpha-derived soft drop shadow behind the enlarged cursor.
+    /// Default: `false` so cursor packs with baked-in shadows never double-shadow.
+    pub drop_shadow: bool,
     /// Automatic game suppression (Game Mode/fullscreen/ignored running
     /// processes). Default: `true`. Setting it to `false` keeps only the
     /// explicit foreground `ignore_apps` and presentation-mode checks.
@@ -83,8 +97,11 @@ impl Default for Config {
             config_version: Some(CONFIG_VERSION),
             enabled: true,
             max_scale: DEFAULT_MAX_SCALE,
+            grow_ms: DEFAULT_GROW_MS,
             hold_ms: DEFAULT_HOLD_MS,
+            shrink_ms: DEFAULT_SHRINK_MS,
             arrow_only_pop: DEFAULT_ARROW_ONLY_POP,
+            drop_shadow: DEFAULT_DROP_SHADOW,
             suppress_games: DEFAULT_SUPPRESS_GAMES,
             sensitivity: Sensitivity::default(),
             ignore_apps: vec![
@@ -148,7 +165,9 @@ impl Config {
             self.max_scale = DEFAULT_MAX_SCALE;
         }
         self.max_scale = self.max_scale.clamp(1.0, 8.0);
+        self.grow_ms = self.grow_ms.clamp(40, 1000);
         self.hold_ms = self.hold_ms.min(5000);
+        self.shrink_ms = self.shrink_ms.clamp(40, 2000);
 
         let d = Sensitivity::default();
         let s = &mut self.sensitivity;
@@ -251,10 +270,11 @@ fn parse_inner(text: &str) -> Result<(Config, bool), toml::de::Error> {
     if file_version < 2 {
         migrated = migrate_v1_sensitivity(&mut cfg.sensitivity);
     }
-    // v1-v3 generated `hold_ms = 450` as the default. Upgrade only that
-    // exact legacy default to the faster v4 default; custom values are kept.
-    // v4+ files keep an explicit 450 as written. Old files are not rewritten.
-    if file_version < 4 && cfg.hold_ms == LEGACY_DEFAULT_HOLD_MS {
+    // Upgrade only exact untouched legacy `hold_ms` defaults in memory so
+    // custom values and explicit v5+ choices are never clobbered.
+    if file_version < 4 && cfg.hold_ms == LEGACY_V1_V3_HOLD_MS {
+        cfg.hold_ms = DEFAULT_HOLD_MS;
+    } else if file_version == 4 && cfg.hold_ms == LEGACY_V4_HOLD_MS {
         cfg.hold_ms = DEFAULT_HOLD_MS;
     }
     // Missing `arrow_only_pop` in v1/v2 files resolves to its default `true`
@@ -313,8 +333,8 @@ pub fn render_toml(cfg: &Config) -> String {
     s.push_str("# Edit, save, then choose \"Reload Config\" from the tray menu.\n\n");
 
     s.push_str("# Config schema version. Files without this key hold v1 thresholds;\n");
-    s.push_str("# legacy defaults are upgraded on load, then written as v4 with\n");
-    s.push_str("# arrow_only_pop and the faster 100 ms default hold.\n");
+    s.push_str("# legacy defaults are upgraded on load, then written as v5 with\n");
+    s.push_str("# Apple-like 150/600/280 ms timings and opt-in drop_shadow.\n");
     let _ = writeln!(s, "config_version = {}", CONFIG_VERSION);
     s.push('\n');
     let _ = writeln!(s, "# Master switch (the tray menu can also pause/resume).");
@@ -323,14 +343,20 @@ pub fn render_toml(cfg: &Config) -> String {
     s.push_str("# Peak cursor size multiplier (1.0 - 8.0). 3.5 = 350% cursor.\n");
     let _ = writeln!(s, "max_scale = {}", fmt_f32(cfg.max_scale));
     s.push('\n');
-    s.push_str("# How long the enlarged cursor is held before shrinking back (ms).\n");
-    s.push_str("# Default 100 ms; shorter = snappier return to normal after a shake.\n");
+    s.push_str("# Animation timings (ms): grow (40-1000), velocity-aware hold (0-5000),\n");
+    s.push_str("# shrink (40-2000). Defaults: 150 / 600 / 280.\n");
+    let _ = writeln!(s, "grow_ms = {}", cfg.grow_ms);
     let _ = writeln!(s, "hold_ms = {}", cfg.hold_ms);
+    let _ = writeln!(s, "shrink_ms = {}", cfg.shrink_ms);
     s.push('\n');
     s.push_str("# Only pop while the cursor is the arrow. When true, link hands,\n");
     s.push_str("# text I-beams, wait/appstarting, resize/crosshair and other non-arrow\n");
     s.push_str("# cursors skip the pop instead of being enlarged.\n");
     let _ = writeln!(s, "arrow_only_pop = {}", cfg.arrow_only_pop);
+    s.push('\n');
+    s.push_str("# Opt-in soft drop shadow derived from the active cursor's alpha channel.\n");
+    s.push_str("# Leave false if your cursor theme already includes baked-in shadows.\n");
+    let _ = writeln!(s, "drop_shadow = {}", cfg.drop_shadow);
     s.push('\n');
     s.push_str("# Suppress pops while a game is running (Game Mode/fullscreen or an\n");
     s.push_str("# ignore_apps process). Set false to disable automatic game checks.\n");
@@ -424,11 +450,14 @@ mod tests {
     fn defaults_match_spec() {
         let c = Config::default();
         assert_eq!(c.config_version, Some(CONFIG_VERSION));
-        assert_eq!(c.config_version, Some(4));
+        assert_eq!(c.config_version, Some(5));
         assert!(c.enabled);
         assert_eq!(c.max_scale, 3.5);
-        assert_eq!(c.hold_ms, 100);
+        assert_eq!(c.grow_ms, 150);
+        assert_eq!(c.hold_ms, 600);
+        assert_eq!(c.shrink_ms, 280);
         assert!(c.arrow_only_pop, "arrow_only_pop defaults to true");
+        assert!(!c.drop_shadow, "drop_shadow defaults to false");
         assert!(c.suppress_games, "suppress_games defaults to true");
         assert_eq!(c.ignore_apps,
             vec![
@@ -455,10 +484,13 @@ mod tests {
         assert_eq!(cfg, Config::default());
 
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("config_version = 4"));
+        assert!(text.contains("config_version = 5"));
         assert!(text.contains("max_scale = 3.5"));
-        assert!(text.contains("hold_ms = 100"));
+        assert!(text.contains("grow_ms = 150"));
+        assert!(text.contains("hold_ms = 600"));
+        assert!(text.contains("shrink_ms = 280"));
         assert!(text.contains("arrow_only_pop = true"));
+        assert!(text.contains("drop_shadow = false"));
         assert!(text.contains("suppress_games = true"));
         assert!(text.contains("Adobe Premiere Pro.exe"));
         assert!(text.contains("VALORANT-Win64-Shipping.exe"));
@@ -503,13 +535,16 @@ max_box_px = 120.0
         assert_eq!(cfg.sensitivity, Sensitivity::default());
         assert_eq!(cfg.config_version, Some(CONFIG_VERSION));
         assert!(cfg.arrow_only_pop, "v1 migration enables arrow_only_pop");
-        assert_eq!(cfg.hold_ms, 100, "legacy default hold_ms upgrades to 100 ms");
+        assert_eq!(cfg.hold_ms, 600, "legacy default hold_ms upgrades to 600 ms");
 
-        // The migrated file on disk now matches behaviour and is v4.
+        // The migrated file on disk now matches behaviour and is v5.
         let on_disk = fs::read_to_string(&path).unwrap();
-        assert!(on_disk.contains("config_version = 4"));
+        assert!(on_disk.contains("config_version = 5"));
         assert!(on_disk.contains("arrow_only_pop = true"));
-        assert!(on_disk.contains("hold_ms = 100"));
+        assert!(on_disk.contains("grow_ms = 150"));
+        assert!(on_disk.contains("hold_ms = 600"));
+        assert!(on_disk.contains("shrink_ms = 280"));
+        assert!(on_disk.contains("drop_shadow = false"));
         assert!(on_disk.contains("window_ms = 750"));
         assert!(on_disk.contains("min_velocity = 600.0"));
         assert!(on_disk.contains("min_step_px = 3.0"));
@@ -615,11 +650,11 @@ max_box_px = 120.0
         let (cfg, _) = load_or_create(&path).unwrap();
         assert!(!cfg.arrow_only_pop);
         assert_eq!(cfg.max_scale, 2.5);
-        assert_eq!(cfg.hold_ms, 100, "missing hold_ms resolves to the new default");
+        assert_eq!(cfg.hold_ms, 600, "missing hold_ms resolves to the new default");
         assert_eq!(cfg.sensitivity, Sensitivity::default());
 
         let rendered = render_toml(&cfg);
-        assert!(rendered.contains("config_version = 4"));
+        assert!(rendered.contains("config_version = 5"));
         assert!(rendered.contains("arrow_only_pop = false"));
         assert_eq!(parse(&rendered).unwrap(), cfg);
     }
@@ -636,7 +671,7 @@ max_box_px = 120.0
 
             let (cfg, created) = load_or_create(&path).unwrap();
             assert!(!created);
-            assert_eq!(cfg.hold_ms, 100, "v{version} legacy default 450 -> 100 in memory");
+            assert_eq!(cfg.hold_ms, 600, "v{version} legacy default 450 -> 600 in memory");
             assert_eq!(cfg.config_version, Some(CONFIG_VERSION));
             assert_eq!(
                 fs::read_to_string(&path).unwrap(),
@@ -657,24 +692,70 @@ max_box_px = 120.0
         assert_eq!(cfg.hold_ms, 325, "custom value kept");
         assert_eq!(fs::read_to_string(&path).unwrap(), v2);
 
-        // v4 files may explicitly choose 450 (or any value) and keep it.
-        let v4 = parse("config_version = 4\nhold_ms = 450\n").unwrap();
-        assert_eq!(v4.hold_ms, 450, "explicit 450 in v4 is a user value");
-        let rendered = render_toml(&v4);
-        assert!(rendered.contains("config_version = 4"));
-        assert!(rendered.contains("hold_ms = 450"));
-        assert_eq!(parse(&rendered).unwrap().hold_ms, 450);
+        // v5 files may explicitly choose 100 or 450 (or any value) and keep it.
+        for explicit in [100u32, 450] {
+            let v5 = parse(&format!("config_version = 5\nhold_ms = {explicit}\n")).unwrap();
+            assert_eq!(v5.hold_ms, explicit, "explicit {explicit} in v5 is a user value");
+            let rendered = render_toml(&v5);
+            assert!(rendered.contains("config_version = 5"));
+            assert!(rendered.contains(&format!("hold_ms = {explicit}")));
+            assert_eq!(parse(&rendered).unwrap().hold_ms, explicit);
+        }
 
-        // A v4 file with the new default round-trips too. The faster shrink
-        // is a code-side timeline constant, so v4 config defaults/migration
-        // stay untouched.
-        assert_eq!(CONFIG_VERSION, 4);
-        assert_eq!(DEFAULT_HOLD_MS, 100);
-        assert_eq!(parse("config_version = 4\nhold_ms = 100\n").unwrap().hold_ms, 100);
+        assert_eq!(CONFIG_VERSION, 5);
+        assert_eq!(DEFAULT_GROW_MS, 150);
+        assert_eq!(DEFAULT_HOLD_MS, 600);
+        assert_eq!(DEFAULT_SHRINK_MS, 280);
         let fresh = parse(&render_toml(&Config::default())).unwrap();
-        assert_eq!(fresh.hold_ms, DEFAULT_HOLD_MS);
-        assert_eq!(fresh.hold_ms, 100);
+        assert_eq!(fresh.grow_ms, 150);
+        assert_eq!(fresh.hold_ms, 600);
+        assert_eq!(fresh.shrink_ms, 280);
+        assert!(!fresh.drop_shadow);
         assert_eq!(fresh.config_version, Some(CONFIG_VERSION));
+    }
+
+    #[test]
+    fn v4_config_is_backward_compatible_without_rewrite() {
+        let tmp = TempDir::new("cfg-v4-compat");
+        let path = tmp.path().join("config.toml");
+        let text = "config_version = 4\nmax_scale = 3.25\nhold_ms = 100\narrow_only_pop = true\n";
+        fs::write(&path, text).unwrap();
+
+        let (cfg, created) = load_or_create(&path).unwrap();
+        assert!(!created);
+        assert_eq!(cfg.max_scale, 3.25);
+        assert_eq!(cfg.grow_ms, 150);
+        assert_eq!(cfg.hold_ms, 600, "v4 default 100 migrates to 600 in memory");
+        assert_eq!(cfg.shrink_ms, 280);
+        assert!(!cfg.drop_shadow);
+        assert_eq!(cfg.config_version, Some(CONFIG_VERSION));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            text,
+            "v4 file must not be rewritten on load"
+        );
+
+        let custom = parse("config_version = 4\nhold_ms = 250\n").unwrap();
+        assert_eq!(custom.hold_ms, 250, "custom v4 hold_ms must be preserved");
+    }
+
+    #[test]
+    fn drop_shadow_and_timing_fields_clamp_and_round_trip() {
+        let mut cfg = Config::default();
+        cfg.grow_ms = 10;
+        cfg.hold_ms = 9999;
+        cfg.shrink_ms = 9999;
+        cfg.drop_shadow = true;
+        cfg.sanitize();
+        assert_eq!(cfg.grow_ms, 40);
+        assert_eq!(cfg.hold_ms, 5000);
+        assert_eq!(cfg.shrink_ms, 2000);
+        assert!(cfg.drop_shadow);
+
+        let rendered = render_toml(&cfg);
+        assert!(rendered.contains("drop_shadow = true"));
+        let parsed = parse(&rendered).unwrap();
+        assert_eq!(parsed, cfg);
     }
 
     #[test]
@@ -722,7 +803,7 @@ max_box_px = 120.0
         assert_eq!(cfg.sensitivity, Sensitivity::default());
 
         let minimal = parse("max_scale = 4.0\n").unwrap();
-        assert_eq!(minimal.hold_ms, 100, "missing hold_ms defaults to 100 ms");
+        assert_eq!(minimal.hold_ms, 600, "missing hold_ms defaults to 600 ms");
     }
 
     #[test]
@@ -807,7 +888,7 @@ max_box_px = 120.0
     fn utf8_bom_config_loads_and_preserves_settings() {
         let tmp = TempDir::new("cfg-bom");
         let path = tmp.path().join("config.toml");
-        let text = "\u{FEFF}config_version = 4\nmax_scale = 2.75\nhold_ms = 120\narrow_only_pop = true\n";
+        let text = "\u{FEFF}config_version = 5\nmax_scale = 2.75\nhold_ms = 120\narrow_only_pop = true\n";
         fs::write(&path, text.as_bytes()).unwrap();
 
         let (cfg, created) = load_or_create(&path).expect("BOM-prefixed TOML must load");

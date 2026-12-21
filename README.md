@@ -155,46 +155,58 @@ exercised on demand.
 
 ### Animation
 
-Critically damped spring grow (`150 ms`) → hold (`hold_ms`, default `100 ms`)
-→ critically damped spring settle (`110 ms`) back to 1.0x — `360 ms` total
-with defaults. The normalized spring response (ζ = 1.0, ω = 7) starts with
-zero velocity, rises monotonically, and lands at exactly its target with no
-overshoot and a negligible tail (the last 1% of each phase moves < 0.001) —
-so the grow → hold, hold → settle and settle → 1.0x hand-offs never snap or
-linger. Stopping a shake shrinks the cursor back to normal promptly instead
-of hanging at peak size.
+Apple-like shake-to-locate timing (`config.toml` v5 defaults, customizable):
+
+* **Grow (`grow_ms`, default `150 ms`):** snappy cubic ease-out pop (fast
+  initial expansion with a soft cushion into `max_scale`).
+* **Velocity-Aware Hold (`hold_ms`, default `600 ms`):** stays at peak size
+  and refreshes the hold countdown whenever continued shake energy is
+  detected; the timer only drains once the user's hand slows down.
+* **Shrink (`shrink_ms`, default `280 ms`):** calm critically damped settle
+  (ζ = 1.0, ω = 6.0) that glides smoothly back to 1.0x with no snap, bounce,
+  or overshoot.
+* **Smooth Mid-Shrink Re-Inflation:** shaking again during `Shrink` (short
+  2-reversal / 3-swing burst via `push_reinflate`) transitions straight back
+  into `Grow` from the **current instantaneous scale** with proportional
+  remaining duration — never snapping back to 1.0x or ignoring the shake.
 
 Frames are driven by high-resolution `Instant` (`QueryPerformanceCounter`)
 elapsed time, never `WM_TIMER`. While a pop is active the loop polls input
-without blocking, renders one frame, then waits for the next compositor
-refresh with `DwmFlush` when DWM composition is available. If
-`DwmIsCompositionEnabled` / `DwmFlush` is unavailable or fails, the pacer
-falls back cleanly to an `Instant` deadline (~16.7 ms) with short sleeps.
-At idle the process blocks in `GetMessageW` with no timer, no overlay and no
-DIB. If the cursor crosses to another monitor or the monitor's effective DPI
-changes mid-pop, the cursor is re-snapshotted and the source/overlay is
-rebuilt at the new physical size while the animation clock continues
-smoothly from where it was. The vector-arrow fallback is rendered once at
-peak size with 3x3 supersampling and cached (one plain-memory buffer keyed by
-size) across pops, so `max_scale` does not re-render it on each pop.
+without blocking, renders one frame directly into the DIB, samples the
+freshest `GetCursorPos()` immediately before `UpdateLayeredWindow`, then
+waits for the next compositor refresh with `DwmFlush` when DWM composition is
+available (falling back cleanly to an `Instant` deadline ~16.7 ms if
+unavailable/failing). At idle the process blocks in `GetMessageW` with no
+timer, no overlay, and no DIB. If the cursor crosses to another monitor,
+changes effective DPI, or switches `HCURSOR` mid-pop, it re-snapshots and
+rebuilds at the new physical size (or aborts immediately on non-arrow
+cursors when `arrow_only_pop = true`).
 
-### Cursor image
+### Cursor image (100% cursor-agnostic)
 
-Always read the active cursor's own bitmap first — including when `hCursor`
-equals the standard `IDC_ARROW` handle, because a custom Windows cursor scheme
-resolves that handle to themed artwork:
+CursorPop contains **no hardcoded arrow/vector geometry**. It always captures
+and scales the live active `HCURSOR` from the user's current theme:
 
-1. `GetCursorInfo` + `GetIconInfo`, `GetDIBits` to 32bpp BGRA, alpha channel if
-   present, otherwise the 1bpp AND mask, then premultiplied and bilinearly
-   upscaled. This preserves custom cursor themes, I-beams, hands, resize arrows
-   and app cursors.
-2. If extraction fails or the format is unsupported (monochrome cursor,
-   unreadable mask, bit depth other than 24/32), dimensions are read from the
-   handle and a 3x3-supersampled white vector arrow with a dark outline is
-   rendered at that size (32x32 if dimensions are unreadable).
-3. If extraction succeeds but every pixel is fully transparent, the snapshot
-   is treated as empty and the same vector-arrow fallback is used — never a
-   black box or an invisible overlay.
+1. `GetCursorInfo` + `GetIconInfo`, `GetDIBits` supporting **32bpp alpha**,
+   **24bpp / indexed / zero-alpha AND-mask** (`BitmapInfo1bpp` palette-safe),
+   and **1bpp monochrome AND+XOR** cursors natively.
+2. When the live arrow comes from a multi-frame `.cur` file (`HKCU\Control
+   Panel\Cursors\Arrow`, read-only) with a strictly larger native frame than
+   the current 1.0x cursor, that native frame is loaded via `LoadImageW` for
+   crisper scaling (single-frame 32×32 packs are never GDI pre-blurred).
+3. Upscaling uses **premultiplied-alpha Catmull-Rom bicubic resampling**
+   clamped to the inner 2×2 neighborhood (zero ringing/halos, zero dark
+   fringes, zero per-frame heap allocations). Downscaling from a larger native
+   `.cur` frame uses area-average resampling.
+4. When `drop_shadow = true` (default `false`), a soft shadow derived solely
+   from the captured cursor's own alpha channel is composited behind it
+   inside a pre-allocated padded DIB buffer.
+5. Hotspot placement uses continuous subpixel phase alignment so the scaled
+   hotspot stays pinned to the exact live `GetCursorPos()` coordinate across
+   all scales, DPIs, negative monitor coordinates, and shadow padding.
+6. If the live cursor bitmap is unreadable or completely transparent, the pop
+   is skipped cleanly (`StartError::CaptureFailed`) — never a hardcoded shape
+   or black box.
 
 ## Diagnostics
 
@@ -248,11 +260,14 @@ cursor filter. It exercises the cursor capture → layered window →
 `%APPDATA%\CursorPop\config.toml` is generated on first run:
 
 ```toml
-config_version = 4
+config_version = 5
 enabled = true
 max_scale = 3.5
-hold_ms = 100
+grow_ms = 150
+hold_ms = 600
+shrink_ms = 280
 arrow_only_pop = true
+drop_shadow = false
 suppress_games = true
 ignore_apps = ["Adobe Premiere Pro.exe", "VALORANT-Win64-Shipping.exe"]
 
@@ -266,36 +281,21 @@ max_box_px = 1200.0
 
 Edit, save, then pick **Reload Config** from the tray menu. A malformed
 file is never overwritten: the app keeps running with its previous
-(in-memory) settings. Out-of-range or non-finite values are clamped.
+(in-memory) settings. Out-of-range or non-finite values are clamped
+(`grow_ms`: `40–1000`, `hold_ms`: `0–5000`, `shrink_ms`: `40–2000`).
 
-### Migration (v1 / v2 / v3 → v4)
+### Migration (v1 / v2 / v3 / v4 → v5)
 
 * **v1** files have no `config_version` key (or `config_version = 1`). On
-  load, each sensitivity field still equal to the exact v1 default is
-  upgraded to the v2 default; fields the user customized are kept as-is.
-  Missing `arrow_only_pop` resolves to `true`. A legacy default `hold_ms =
-  450` is upgraded to `100` in memory; a custom `hold_ms` is kept. A migrated
-  default v1 file is rewritten once as `config_version = 4`; a v1 file with
-  custom sensitivity values is left untouched on disk while still getting
-  the in-memory upgrades.
-* **v2** files are never migrated or rewritten, even if they explicitly set
-  old v1 thresholds or omit `arrow_only_pop` (which defaults to `true` in
-  memory). Custom values — including an explicit `arrow_only_pop = false`
-  already present in a v2 file — are preserved verbatim. A legacy default
-  `hold_ms = 450` is upgraded to `100` in memory only; any other `hold_ms`
-  is kept.
-* **v3** files keep `arrow_only_pop` exactly as written across reloads and
-  are not rewritten on load; a legacy default `hold_ms = 450` is likewise
-  upgraded to `100` in memory while custom values are preserved.
-* **v4** files keep every explicit value verbatim, including `hold_ms = 450`
-  if the user deliberately chooses it. `render_toml` round-trips v4,
-  `arrow_only_pop` and `hold_ms` with the rest of the config.
-
-The live config created by v1 is therefore upgraded automatically on next
-launch, or immediately when **Reload Config** is used. Existing v2/v3 live
-configs are read in place without being rewritten and gain the new in-memory
-defaults (including the 100 ms hold) until the user edits them. Custom
-`hold_ms` values in existing configs are never clobbered.
+  load, untouched v1 sensitivity defaults upgrade to v2 defaults and a
+  legacy default `hold_ms = 450` upgrades to `600` (custom values kept). A
+  migrated default v1 file is rewritten once as `config_version = 5`.
+* **v2 / v3 / v4** files are **never rewritten on load**. Missing
+  `grow_ms`/`shrink_ms`/`drop_shadow` default to `150`/`280`/`false` in
+  memory; untouched legacy `hold_ms` defaults (`450` in v1–v3, `100` in v4)
+  upgrade to `600` in memory while custom values are preserved verbatim.
+* **v5** files keep every explicit value verbatim (including `hold_ms = 100`
+  or `450` if deliberately chosen). `render_toml` round-trips all fields.
 
 ## Build & Test
 
@@ -310,61 +310,52 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
 
 ## Verification Status
 
-* `cargo test` — **99 passed, 0 failed, 0 ignored** (config defaults +
-  generation/parsing/sanitizing + single-pass v1→v2→v3→v4 migration +
-  `suppress_games` toggle + UTF-8 BOM + 64 KiB cap + corrupt binary/NUL
-  handling + legacy `hold_ms = 450` → `100` migration without rewriting old
-  files + custom `hold_ms` preservation in temp dirs; realistic 800/1600 DPI
-  wiggles at 125/500/1000 Hz, slow warm-up → fast burst, post-settle re-arm,
-  non-finite/out-of-order timestamp overflow safety; suppression state
-  mapping incl. `QUNS_BUSY` allowed, 500 ms TTL + `foreground_hwnd` cache
-  invalidation, `suppress_games` toggling, Unicode case-folding + zero-alloc
-  UTF-16 matching, background `ignore_apps` non-suppression on known
-  non-ignored foreground, UIPI/unknown-foreground fail-closed fallback,
-  negative/multi-monitor/degenerate/maximized-captioned fullscreen checks;
-  locked 150 ms grow / 100 ms hold / 110 ms critically damped settle (360 ms
-  total, ζ = 1.0, ω = 7) with no-snap boundaries and zero-initial-velocity;
-  strict `arrow_only_pop` rejection of `IDC_HAND`, `IDC_IBEAM`, `IDC_WAIT`,
-  `IDC_APPSTARTING`, resize, `IDC_CROSS`, `IDC_NO`, `IDC_HELP`, custom
-  cursors, null/hidden/`CURSOR_SUPPRESSED`; mid-pop transition abort/rebase
-  without stale `hCursor` reuse; mixed-DPI scaling and negative-coordinate
-  origins; 1bpp `BitmapInfo1bpp` palette-safe AND-mask extraction;
-  in-memory GDI alpha/24bpp/zero-alpha/standard `IDC_ARROW` snapshots;
-  empty/unreadable fallbacks; vector-arrow cache reuse; raw-input flag,
-  header, bounded queue, and re-entrant `drain_into` push safety; tray menu
-  mapping, embedded icon validation, `.rc`/`resource.h`/Rust id sync;
-  debug-disabled no-op).
-* `cargo build --release` — succeeds with **zero warnings**; `cursorpop.exe`
-  is **584,704 bytes (571.0 KiB / 0.56 MB)**, SHA-256
-  `50127A911A9188B62EA737B09A947316938A4DC4074E9D981DE996485EB42C6A`,
-  `SizeOfImage = 618,496 bytes (604.0 KiB)` (`.text` 420,800 B, `.rdata`
-  70,312 B, `.data` 2,848 B, `.bss` 608 B, `.rsrc` 49,480 B).
-* Memory benchmark (`cargo test memory_footprint -- --nocapture`,
-  `K32GetProcessMemoryInfo` in the debug test-harness process):
-  * before: `PrivateUsage = 1,634,304 B (1.56 MiB)`, `WorkingSetSize = 8,695,808 B (8.29 MiB)`
-  * after 1 warmup cycle: `PrivateUsage = 1,679,360 B (1.60 MiB)`, `WorkingSetSize = 9,543,680 B (9.10 MiB)`
-  * after 20 overlay+DIB+render+destroy cycles: `PrivateUsage = 1,691,648 B (1.61 MiB)`, `WorkingSetSize = 9,572,352 B (9.13 MiB)`
-  * net post-warmup `PrivateUsage` growth: **12,288 B (12 KiB)**.
-  * Note: a strict sub-1 MB `PrivateUsage` target is *aspirational /
-    unachievable on Win32* due to mandatory OS/loader heap and DLL pages
-    (`ntdll`/`kernel32`/`user32`/`gdi32`/`shell32`/`dwmapi`). Startup and
-    post-settle `SetProcessWorkingSetSize(-1, -1)` trim idle resident pages.
+* `cargo test` — **88 passed, 0 failed, 0 ignored** (v5 config defaults,
+  single-pass v1–v4→v5 migration, v4 backward-compat without rewrite,
+  `grow_ms`/`hold_ms`/`shrink_ms` clamping, opt-in `drop_shadow` round-trip,
+  UTF-8 BOM + 64 KiB cap + corrupt binary/NUL handling; realistic
+  800/1600 DPI wiggles, slow warm-up → fast burst, post-settle re-arm,
+  non-finite/out-of-order timestamp overflow safety, 2-reversal mid-shrink
+  `push_reinflate`; suppression state mapping, 500 ms TTL + `foreground_hwnd`
+  cache invalidation, Unicode case-folding, background `ignore_apps`
+  non-suppression, UIPI fail-closed fallback, negative/multi-monitor/
+  maximized-captioned checks; Apple-like `150 / 600 / 280 ms` `PopTimeline`
+  curves, velocity-aware hold refresh, smooth mid-shrink re-inflation from
+  instantaneous scale; clamped premultiplied Catmull-Rom bicubic resampling +
+  zero-bleed + buffer reuse, area-average downscale; opt-in alpha-derived
+  `drop_shadow` passthrough vs. padded composite; subpixel hotspot invariance
+  across scales/DPIs/negative coords/shadows; cursor-agnostic color, 24bpp
+  AND-mask, 1bpp monochrome AND+XOR, `.cur` multi-frame selector, and
+  empty/null `None` capture; strict `arrow_only_pop` rejection and mid-pop
+  transition abort/rebase; raw-input flag/header/queue/re-entrancy; tray
+  menu & embedded icon resource sync; debug-disabled no-op).
+* `cargo build --release --target-dir %TEMP%\cursorpop-release-check` —
+  succeeds with **0 errors, 0 warnings**; verified binary is **594,944 bytes
+  (581.0 KiB / 0.57 MB)**, SHA-256
+  `748C2DB98237853ECEF035206CAC0E239A15D02F8901D999893FEB263B439C19`,
+  `SizeOfImage = 626,688 bytes (612.0 KiB)`, `RT_GROUP_ICON id=1` (118 B, 8
+  entries).
+  *(Note: `target\release\cursorpop.exe` was left untouched because PID `712`,
+  started earlier from commit `4916daa`, holds a file lock on it. Live
+  observed memory of PID `712`: `PrivateMemorySize64 = 1,802,240 B (1.72 MiB)`,
+  `WorkingSet64 = 1,572,864 B (1.50 MiB)`.)*
+* Memory benchmark (`cargo test memory_footprint -- --nocapture`, debug
+  harness with clamped bicubic + `drop_shadow = true`):
+  * before: `PrivateUsage = 1,646,592 B (1.57 MiB)`, `WorkingSetSize = 8,695,808 B (8.29 MiB)`
+  * after 1 warmup cycle: `PrivateUsage = 1,740,800 B (1.66 MiB)`, `WorkingSetSize = 9,633,792 B (9.19 MiB)`
+  * after 20 cycles: `PrivateUsage = 1,740,800 B (1.66 MiB)`, `WorkingSetSize = 9,633,792 B (9.19 MiB)`
+  * net post-warmup `PrivateUsage` growth: **0 B**.
 * `devkit.check()` and `devkit.audit()` results are recorded in the handoff
   for this change.
-* This pass did not launch the rebuilt exe (no `cursorpop` process was
-  started and no live debug log was written); live shake/pop, suppression,
-  multi-DPI, and tray icon checks still need manual confirmation.
+* This pass did not launch the rebuilt exe and did not terminate PID `712`.
 
-Not verified (the exe was deliberately not launched):
+Not verified (rebuilt exe was deliberately not launched):
 
-* Live shake → pop on real hardware with the 150 ms / 100 ms / 110 ms
-  timeline and `DwmFlush` pacing, mid-animation multi-monitor or DPI-change
-  rebase, live `arrow_only_pop` rejecting real `IDC_HAND`/`IDC_IBEAM` cursors,
-  **Test Pop** visibility on screen, tray menu interaction, notification-area
-  icon appearance, suppression inside Premiere Pro / VALORANT / exclusive
-  fullscreen, and live `cursorpop.exe` Task Manager idle vs. post-pop RAM.
-* Actual contents of `%TEMP%\cursorpop-debug.log` from a real `--debug` run
-  of this build.
+* Live visual feel of the `150 / 600 / 280 ms` Apple-like curves,
+  velocity-aware hold refresh, smooth mid-shrink re-inflation, Catmull-Rom
+  bicubic sharpness on `Moga-White-Free` and other cursor themes, opt-in
+  `drop_shadow = true` visual balance, subpixel hotspot tracking during fast
+  wrist shakes, multi-monitor/DPI rebase, and real-world suppression.
 
 ## Accepted Windows Compositor / Overlay Limits
 
