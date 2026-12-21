@@ -48,12 +48,16 @@ pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 ///   `max_box_px = 6000.0` unchanged). Untouched v7–v10 defaults (`450.0` /
 ///   `2.0`) upgrade in memory to `550.0` / `3.0` without rewriting files;
 ///   explicit custom overrides and v11 choices are preserved verbatim.
-pub const CONFIG_VERSION: u32 = 11;
+/// * v12: faster, more gradual shrink (`shrink_ms = 180` with `ω = 4.5`
+///   critically damped settle). Untouched v7–v11 `shrink_ms = 240` upgrades in
+///   memory to `180` without rewriting files; custom overrides and explicit
+///   v12 choices are preserved verbatim.
+pub const CONFIG_VERSION: u32 = 12;
 
 pub const DEFAULT_MAX_SCALE: f32 = 3.5;
 pub const DEFAULT_GROW_MS: u32 = 150;
 pub const DEFAULT_HOLD_MS: u32 = 550;
-pub const DEFAULT_SHRINK_MS: u32 = 240;
+pub const DEFAULT_SHRINK_MS: u32 = 180;
 pub const DEFAULT_ARROW_ONLY_POP: bool = true;
 pub const DEFAULT_HIDE_CURSOR_DURING_POP: bool = true;
 pub const DEFAULT_DROP_SHADOW: bool = false;
@@ -67,6 +71,7 @@ const LEGACY_V4_HOLD_MS: u32 = 100;
 const LEGACY_V5_V7_HOLD_MS: u32 = 600;
 const LEGACY_V5_V6_SHRINK_MS: u32 = 280;
 const LEGACY_V7_SHRINK_MS: u32 = 230;
+const LEGACY_V7_V11_SHRINK_MS: u32 = 240;
 
 /// v1 sensitivity defaults, kept only so old config files can be migrated.
 const V1_WINDOW_MS: u32 = 350;
@@ -115,7 +120,7 @@ pub struct Config {
     /// How long the enlarged cursor holds at `max_scale` after shake energy
     /// subsides before shrinking back (ms). Default: 550 ms.
     pub hold_ms: u32,
-    /// Shrink animation duration (ms). Default: 240 ms (normalized critically damped `omega = 7.0`).
+    /// Shrink animation duration (ms). Default: 180 ms (normalized critically damped `omega = 4.5`).
     pub shrink_ms: u32,
     /// Keep the pop strictly on the user's active system normal arrow cursor.
     /// When `true`, shaking over or crossing visible non-arrow cursors
@@ -344,6 +349,8 @@ fn parse_inner(text: &str) -> Result<(Config, bool), toml::de::Error> {
         cfg.shrink_ms = DEFAULT_SHRINK_MS;
     } else if file_version == 7 && cfg.shrink_ms == LEGACY_V7_SHRINK_MS {
         cfg.shrink_ms = DEFAULT_SHRINK_MS;
+    } else if (7..=11).contains(&file_version) && cfg.shrink_ms == LEGACY_V7_V11_SHRINK_MS {
+        cfg.shrink_ms = DEFAULT_SHRINK_MS;
     }
     // Missing `arrow_only_pop` in v1/v2 files resolves to its default `true`
     // through serde; an explicit value (including `false`) is preserved.
@@ -418,8 +425,8 @@ pub fn render_toml(cfg: &Config) -> String {
     s.push_str("# Edit, save, then choose \"Reload Config\" from the tray menu.\n\n");
 
     s.push_str("# Config schema version. Files without this key hold v1 thresholds;\n");
-    s.push_str("# legacy defaults are upgraded on load, then written as v11 with\n");
-    s.push_str("# 150/550/240 ms timings, 3.5x scale, hide_cursor_during_pop, and opt-in drop_shadow.\n");
+    s.push_str("# legacy defaults are upgraded on load, then written as v12 with\n");
+    s.push_str("# 150/550/180 ms timings, 3.5x scale, hide_cursor_during_pop, and opt-in drop_shadow.\n");
     let _ = writeln!(s, "config_version = {}", CONFIG_VERSION);
     s.push('\n');
     let _ = writeln!(s, "# Master switch (the tray menu can also pause/resume).");
@@ -429,7 +436,7 @@ pub fn render_toml(cfg: &Config) -> String {
     let _ = writeln!(s, "max_scale = {}", fmt_f32(cfg.max_scale));
     s.push('\n');
     s.push_str("# Animation timings (ms): grow (40-1000), velocity-aware hold (0-5000),\n");
-    s.push_str("# shrink (40-2000). Defaults: 150 / 550 / 240.\n");
+    s.push_str("# shrink (40-2000). Defaults: 150 / 550 / 180.\n");
     let _ = writeln!(s, "grow_ms = {}", cfg.grow_ms);
     let _ = writeln!(s, "hold_ms = {}", cfg.hold_ms);
     let _ = writeln!(s, "shrink_ms = {}", cfg.shrink_ms);

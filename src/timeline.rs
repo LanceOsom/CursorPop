@@ -6,10 +6,10 @@
 //!   refreshes only while continued oscillating shake energy is observed,
 //!   bounded by a hard maximum hold ceiling so normal linear mouse movement
 //!   can never pin the cursor enlarged indefinitely.
-//! * **Shrink (`240 ms` default):** normalized critically damped settle
-//!   (`ζ = 1.0`, `ω = 7.0`) that starts moving immediately on frame 1 with no
-//!   hesitant pause, reaches exact `1.0x` at `t = 1.0` with zero sticky tail,
-//!   and unconditionally transitions to [`PopPhase::Done`] once
+//! * **Shrink (`180 ms` default):** normalized critically damped settle
+//!   (`ζ = 1.0`, `ω = 4.5`) that spreads deceleration evenly across the full
+//!   descent without front-loading or a lingering tail, reaches exact `1.0x`
+//!   at `t = 1.0`, and unconditionally transitions to [`PopPhase::Done`] once
 //!   `elapsed >= shrink_ms`.
 //! * **Mid-Shrink Re-Inflation:** smoothly re-enters `Grow` from the current
 //!   instantaneous scale with proportional remaining duration, gated by
@@ -22,14 +22,14 @@ pub const DEFAULT_GROW_MS: f32 = 150.0;
 /// Default velocity-aware hold duration (ms) once shake energy subsides.
 pub const DEFAULT_HOLD_MS: f32 = 550.0;
 /// Default normalized critically damped shrink duration (ms).
-pub const DEFAULT_SHRINK_MS: f32 = 240.0;
+pub const DEFAULT_SHRINK_MS: f32 = 180.0;
 /// Default minimum pop scale for gentle shakes near `min_velocity`.
 pub const DEFAULT_MIN_POP_SCALE: f32 = 1.45;
 /// Default shake velocity (counts/sec) that reaches full `max_scale`.
 pub const DEFAULT_MAX_VELOCITY_FOR_FULL_SCALE: f32 = 4200.0;
 
 /// Decay rate of the critically damped (`ζ = 1.0`) shrink spring over `[0, 1]`.
-const SHRINK_SPRING_OMEGA: f32 = 7.0;
+const SHRINK_SPRING_OMEGA: f32 = 4.5;
 /// Maximum number of mid-shrink re-inflations allowed within a single pop.
 const MAX_REINFLATES_PER_POP: u8 = 3;
 /// Minimum fraction of `shrink_ms` that must elapse before reinflate is allowed.
@@ -58,9 +58,9 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
-/// Normalized critically damped (`ζ = 1.0`, `ω = 7.0`) remaining scale fraction
-/// on `[0, 1]`: `1.0` at `t = 0` (`max_scale`), crisp immediate departure,
-/// monotonic descent, and exact `0.0` at `t = 1` (`1.0x`).
+/// Normalized critically damped (`ζ = 1.0`, `ω = 4.5`) remaining scale fraction
+/// on `[0, 1]`: `1.0` at `t = 0` (`start_scale`), smooth gradual deceleration
+/// across the full descent, monotonic, and exact `0.0` at `t = 1` (`1.0x`).
 ///
 /// Uses `(f(t) - f(1)) / (1 - f(1))` where `f(t) = (1 + ωt)e^(-ωt)`, eliminating
 /// both hesitant smoothstep pauses and long asymptotic sticky tails.
