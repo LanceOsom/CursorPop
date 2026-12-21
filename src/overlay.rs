@@ -1,28 +1,33 @@
-﻿//! Temporary Win32 cursor overlay: hide nothing, mutate nothing — capture and
-//! present a scaled copy of the live active cursor in a click-through layered
-//! window that exists only while the pop animation runs.
+﻿//! Temporary Win32 cursor overlay: capture and present a scaled copy of the
+//! live active cursor in a click-through layered window that exists only while
+//! the pop animation runs. Optionally hides the duplicate 1x system cursor via
+//! [`crate::mag`] (`Magnification.dll` `MagShowSystemCursor`) with strict RAII
+//! restoration and `DwmFlush()` frame-synced handoff.
 //!
 //! Pure animation state lives in [`crate::timeline`] and pure pixel/shadow/
 //! placement math lives in [`crate::imaging`]. This module owns only Win32
 //! cursor observation/capture, GDI DIB/layered-window presentation, `DwmFlush`
 //! frame pacing, and [`Animator`] orchestration.
 //!
-//! Safety: the real system cursor is never hidden or modified, and no
-//! registry key or `SystemParametersInfoW` setting is written.
+//! Safety: no `SetSystemCursor`, `SystemParametersInfoW`, `ShowCursor`,
+//! `WH_MOUSE_LL`, or registry write is ever performed.
 
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_void, OsString};
 use std::fs::File;
 use std::io::{self, Read};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStringExt;
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_CLASS_ALREADY_EXISTS, ERROR_SUCCESS, HWND, POINT, SIZE,
+    GetLastError, ERROR_CLASS_ALREADY_EXISTS, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, SIZE,
+    WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmFlush, DwmIsCompositionEnabled};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -45,8 +50,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, ICONINFO, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM,
     IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_UPARROW, IDC_WAIT,
     IMAGE_CURSOR, LR_LOADFROMFILE, LR_SHARED, OCR_NORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY, WM_ENDSESSION, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::dlog;
@@ -225,8 +230,17 @@ impl CursorObservation {
 }
 
 #[inline]
+pub fn is_cursor_visible_for(hcursor: HCURSOR, flags: u32, mag_hiding: bool) -> bool {
+    if hcursor.is_null() || (flags & CURSOR_SUPPRESSED) != 0 {
+        return false;
+    }
+    mag_hiding || (flags & CURSOR_SHOWING) != 0
+}
+
+#[cfg(test)]
+#[inline]
 fn is_cursor_visible(hcursor: HCURSOR, flags: u32) -> bool {
-    !hcursor.is_null() && (flags & CURSOR_SHOWING) != 0 && (flags & CURSOR_SUPPRESSED) == 0
+    is_cursor_visible_for(hcursor, flags, false)
 }
 
 /// Classify a non-arrow handle into a static diagnostic reason string (zero alloc).
@@ -264,7 +278,11 @@ unsafe fn classify_non_arrow_reason(hcursor: HCURSOR, kind: CursorKind) -> &'sta
 }
 
 /// Observe and classify the active system cursor in a single `GetCursorInfo` call.
-pub fn observe_active_cursor() -> CursorObservation {
+///
+/// Pass `mag_hiding = true` while our own `MagCursorGuard` is active so that if
+/// any Windows build/driver clears `CURSOR_SHOWING` during `MagShowSystemCursor(FALSE)`,
+/// we do not self-abort the pop (null handles and `CURSOR_SUPPRESSED` still abort).
+pub fn observe_active_cursor_for(mag_hiding: bool) -> CursorObservation {
     unsafe {
         let mut ci: CURSORINFO = zeroed();
         ci.cbSize = size_of::<CURSORINFO>() as u32;
@@ -279,7 +297,7 @@ pub fn observe_active_cursor() -> CursorObservation {
                 arrow_hcursor: null_mut(),
             };
         }
-        if !is_cursor_visible(ci.hCursor, ci.flags) {
+        if !is_cursor_visible_for(ci.hCursor, ci.flags, mag_hiding) {
             return CursorObservation {
                 kind: CursorKind::Unavailable,
                 reason: "hidden_or_null",
@@ -305,6 +323,11 @@ pub fn observe_active_cursor() -> CursorObservation {
             arrow_hcursor: arrow,
         }
     }
+}
+
+/// Observe and classify the active system cursor strictly requiring `CURSOR_SHOWING`.
+pub fn observe_active_cursor() -> CursorObservation {
+    observe_active_cursor_for(false)
 }
 
 /// Emit a single-line `--debug` log entry for a rejected (hidden/null) cursor handle (zero alloc).
@@ -825,6 +848,47 @@ impl FramePacer {
         }
     }
 
+    /// Run one `DwmFlush()` for zero-blink Magnification cursor handoff without
+    /// sleeping or looping if DWM composition is unavailable or fails.
+    pub fn flush_once_for_handoff(&mut self, stage: &str) -> bool {
+        if !self.dwm_ok {
+            return false;
+        }
+        if !self.dwm_checked {
+            self.dwm_checked = true;
+            let mut enabled: i32 = 0;
+            let hr = unsafe { DwmIsCompositionEnabled(&mut enabled) };
+            if hr < 0 || enabled == 0 {
+                self.dwm_ok = false;
+                dlog!(
+                    "anim: DWM composition unavailable (hr=0x{:08X}, enabled={enabled}) - falling back to Instant deadline pacing",
+                    hr as u32
+                );
+                return false;
+            }
+            dlog!("anim: pacing via DwmFlush (DWM composition enabled)");
+        }
+        let before = Instant::now();
+        let hr = unsafe { DwmFlush() };
+        let after = Instant::now();
+        if hr >= 0 {
+            let dwm_elapsed = after.saturating_duration_since(before);
+            dlog!(
+                "mag: DwmFlush({stage}) ok ({:.2} ms)",
+                dwm_elapsed.as_secs_f32() * 1000.0
+            );
+            self.last_frame = Some(after);
+            true
+        } else {
+            self.dwm_ok = false;
+            dlog!(
+                "mag: DwmFlush({stage}) failed (hr=0x{:08X}) - continuing without blocking",
+                hr as u32
+            );
+            false
+        }
+    }
+
     pub fn wait_next_frame(&mut self) {
         if self.dwm_ok {
             if !self.dwm_checked {
@@ -933,6 +997,40 @@ pub fn process_memory_bytes() -> Option<(usize, usize)> {
 static OVERLAY_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 const HGDI_ERROR_VAL: HGDIOBJ = usize::MAX as HGDIOBJ;
 
+thread_local! {
+    static REBASING_OVERLAY: Cell<bool> = const { Cell::new(false) };
+}
+
+struct RebaseGuard;
+
+impl Drop for RebaseGuard {
+    fn drop(&mut self) {
+        REBASING_OVERLAY.with(|r| r.set(false));
+    }
+}
+
+unsafe extern "system" fn overlay_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_DESTROY => {
+            if !REBASING_OVERLAY.with(|r| r.get()) {
+                crate::mag::emergency_restore("overlay WM_DESTROY");
+            }
+        }
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                crate::mag::emergency_unload("overlay WM_ENDSESSION");
+            }
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
 struct Overlay {
     hwnd: HWND,
     mem_dc: HDC,
@@ -953,7 +1051,7 @@ impl Overlay {
             let class_name = w!("CursorPopOverlay");
             if !OVERLAY_CLASS_REGISTERED.load(Ordering::Acquire) {
                 let wc = WNDCLASSW {
-                    lpfnWndProc: Some(DefWindowProcW),
+                    lpfnWndProc: Some(overlay_wndproc),
                     hInstance: hinstance,
                     lpszClassName: class_name,
                     ..zeroed()
@@ -1325,6 +1423,7 @@ fn is_valid_active_scale(scale: f32, phase: PhaseKind) -> bool {
 
 /// A running pop animation. Exists only between trigger and settle.
 pub struct Animator {
+    mag_guard: crate::mag::MagCursorGuard,
     overlay: Overlay,
     source: Source,
     shadow_scratch: ShadowScratch,
@@ -1354,17 +1453,21 @@ impl Animator {
     pub fn start(
         pop: PopConfig,
         arrow_only_pop: bool,
+        hide_cursor_during_pop: bool,
+        mag_session: Rc<RefCell<crate::mag::MagCursorSession>>,
         now_ms: u64,
     ) -> Result<Self, StartError> {
         dlog!(
-            "overlay: Animator::start max_scale={} grow={}ms hold={}ms shrink={}ms shadow={} arrow_only={} now_ms={now_ms}",
+            "overlay: Animator::start max_scale={} grow={}ms hold={}ms shrink={}ms shadow={} arrow_only={} hide_cursor={} now_ms={now_ms}",
             pop.max_scale,
             pop.grow_ms,
             pop.hold_ms,
             pop.shrink_ms,
             pop.drop_shadow,
-            arrow_only_pop
+            arrow_only_pop,
+            hide_cursor_during_pop
         );
+        // Strictly check CURSOR_SHOWING != 0 BEFORE hiding the system cursor.
         let obs = observe_active_cursor();
         let capture_hcursor = match obs.resolve(arrow_only_pop) {
             CursorResolution::Hidden => {
@@ -1438,7 +1541,8 @@ impl Animator {
             capture_hcursor as usize,
             window_hwnd as usize
         );
-        Ok(Self {
+        let mut animator = Self {
+            mag_guard: crate::mag::MagCursorGuard::new(mag_session),
             overlay,
             source,
             shadow_scratch,
@@ -1458,7 +1562,30 @@ impl Animator {
             last_observed_hcursor: obs.raw_hcursor,
             window_hwnd,
             track_live_cursor: true,
-        })
+        };
+        // Zero-blink start handoff: present frame 0 at exact 1.0x hotspot,
+        // flush once so DWM commits it, then hide the real 1x system cursor.
+        let start_pt = cursor_pos().unwrap_or(POINT {
+            x: obs.pos.0,
+            y: obs.pos.1,
+        });
+        animator.render_at(start_pt, 1.0).map_err(StartError::Io)?;
+        if hide_cursor_during_pop && animator.mag_guard.preflight_hide(Instant::now()) {
+            animator.pacer.flush_once_for_handoff("start_handoff");
+            animator.mag_guard.hide(Instant::now());
+        }
+        let ready_now = Instant::now();
+        animator.pop_started_at = ready_now;
+        animator.last_tick = ready_now;
+        Ok(animator)
+    }
+
+    pub fn is_hiding_system_cursor(&self) -> bool {
+        self.mag_guard.is_hidden()
+    }
+
+    pub fn release_mag_cursor(&mut self) {
+        self.mag_guard.restore("config_reload");
     }
 
     pub fn notify_motion(&mut self, dx: f32, dy: f32, t_ms: u64) {
@@ -1492,6 +1619,22 @@ impl Animator {
         ok
     }
 
+    fn finish_and_hide(&mut self) -> bool {
+        dlog!(
+            "phase: Shrink -> Done elapsed_ms={:.1} scale=1.000x",
+            self.timeline.pop_elapsed_ms()
+        );
+        self.timeline.force_done();
+        if self.mag_guard.is_hidden() {
+            // Zero-blank end handoff: restore real hardware cursor FIRST, flush
+            // once so DWM composites it back at 1x, then hide the overlay.
+            self.mag_guard.restore("pop_done");
+            self.pacer.flush_once_for_handoff("end_handoff");
+        }
+        self.overlay.hide();
+        false
+    }
+
     fn abort_and_hide(&mut self, reason: &str) -> bool {
         dlog!(
             "phase: Watchdog/Error abort ({reason}) elapsed_ms={:.1} scale={:.3}x",
@@ -1499,6 +1642,7 @@ impl Animator {
             self.timeline.current_scale()
         );
         self.timeline.force_done();
+        self.mag_guard.restore(reason);
         self.overlay.hide();
         false
     }
@@ -1524,12 +1668,7 @@ impl Animator {
 
         let prev_phase = self.timeline.phase_kind();
         let Some(scale) = self.timeline.advance(dt_ms) else {
-            dlog!(
-                "phase: Shrink -> Done elapsed_ms={:.1} scale=1.000x",
-                self.timeline.pop_elapsed_ms()
-            );
-            self.overlay.hide();
-            return false;
+            return self.finish_and_hide();
         };
         let next_phase = self.timeline.phase_kind();
         if prev_phase != next_phase {
@@ -1555,13 +1694,7 @@ impl Animator {
 
         if !is_valid_active_scale(scale, next_phase) {
             if next_phase == PhaseKind::Shrink && scale.is_finite() && scale >= 1.0 {
-                dlog!(
-                    "phase: Shrink -> Done elapsed_ms={:.1} scale=1.000x",
-                    self.timeline.pop_elapsed_ms()
-                );
-                self.timeline.force_done();
-                self.overlay.hide();
-                return false;
+                return self.finish_and_hide();
             }
             return self.abort_and_hide("invalid_scale");
         }
@@ -1619,7 +1752,7 @@ impl Animator {
     }
 
     fn sync_live_cursor(&mut self, pt: POINT) -> bool {
-        let obs = observe_active_cursor();
+        let obs = observe_active_cursor_for(self.mag_guard.is_hidden());
         let effective_hcursor = match obs.resolve(self.arrow_only_pop) {
             CursorResolution::Hidden => {
                 log_rejected_cursor("active_transition", &obs);
@@ -1685,7 +1818,11 @@ impl Animator {
                 };
                 if cap_w != self.overlay.cap_w || cap_h != self.overlay.cap_h {
                     match Overlay::new(cap_w, cap_h) {
-                        Ok(o) => self.overlay = o,
+                        Ok(o) => {
+                            REBASING_OVERLAY.with(|r| r.set(true));
+                            let _rebase = RebaseGuard;
+                            self.overlay = o;
+                        }
                         Err(e) => {
                             dlog!("anim: rebase Overlay::new({cap_w}x{cap_h}) failed: {e}");
                             return !hcursor_changed;
@@ -1797,6 +1934,13 @@ impl Animator {
                 }
             },
         )
+    }
+}
+
+impl Drop for Animator {
+    fn drop(&mut self) {
+        self.mag_guard.restore("animator_drop");
+        self.overlay.hide();
     }
 }
 
@@ -2214,12 +2358,34 @@ mod tests {
     }
 
     #[test]
+    fn mid_pop_mag_hiding_prevents_self_abort_when_cursor_showing_clears() {
+        let arrow = unsafe { system_arrow_handle() };
+        assert!(!arrow.is_null());
+        // Before pop (mag_hiding=false), cleared CURSOR_SHOWING still rejects.
+        assert!(!is_cursor_visible_for(arrow, 0, false));
+        // During active Mag hiding, cleared CURSOR_SHOWING must NOT self-abort.
+        assert!(is_cursor_visible_for(arrow, 0, true));
+        assert!(is_cursor_visible_for(arrow, CURSOR_SHOWING, true));
+        // Touch/pen suppression and null handles still abort even while hiding.
+        assert!(!is_cursor_visible_for(arrow, CURSOR_SUPPRESSED, true));
+        assert!(!is_cursor_visible_for(
+            arrow,
+            CURSOR_SHOWING | CURSOR_SUPPRESSED,
+            true
+        ));
+        assert!(!is_cursor_visible_for(null_mut(), CURSOR_SHOWING, true));
+        assert!(!is_cursor_visible_for(null_mut(), 0, true));
+    }
+
+    #[test]
     fn memory_footprint_does_not_grow_across_repeated_pop_cycles() {
         let src = vec![0xFF80_C0FFu32; 32 * 32];
         let sh = ShadowLayout::for_scale(true, 3.5);
         let cap_w = 113 + sh.pad_l + sh.pad_r;
         let cap_h = 113 + sh.pad_t + sh.pad_b;
+        let mag_session = crate::mag::MagCursorSession::new_shared();
         let run_cycle = || {
+            let mut guard = crate::mag::MagCursorGuard::new(Rc::clone(&mag_session));
             let overlay = Overlay::new(cap_w, cap_h).expect("overlay DIB creation");
             let mut scratch = ShadowScratch::empty();
             scratch.ensure_len((cap_w as usize) * (cap_h as usize));
@@ -2246,24 +2412,40 @@ mod tests {
                     &mut scratch.buf_b,
                 );
             }
+            let _ = guard.hide(Instant::now());
+            guard.restore("mem_bench");
+            drop(guard);
             drop(overlay);
         };
 
-        let before = process_memory_bytes().expect("K32GetProcessMemoryInfo");
+        let before_idle = process_memory_bytes().expect("K32GetProcessMemoryInfo");
         run_cycle();
         let after_warmup = process_memory_bytes().expect("K32GetProcessMemoryInfo");
         for _ in 0..20 {
             run_cycle();
         }
         let after_20 = process_memory_bytes().expect("K32GetProcessMemoryInfo");
+        let mag_loaded = mag_session.borrow().is_loaded();
+        mag_session.borrow_mut().unload();
+        let after_unload = process_memory_bytes().expect("K32GetProcessMemoryInfo");
+        let lazy_load_delta = after_warmup.0 as isize - before_idle.0 as isize;
         let growth = after_20.0.saturating_sub(after_warmup.0);
         println!(
-            "[mem-bench] before=(priv={} ws={}) after_warmup=(priv={} ws={}) after_20=(priv={} ws={}) post_warmup_priv_growth={}B",
-            before.0, before.1, after_warmup.0, after_warmup.1, after_20.0, after_20.1, growth
+            "[mem-bench] mag_loaded={mag_loaded} before_idle=(priv={} ws={}) after_warmup=(priv={} ws={}) lazy_load_delta={}B after_20=(priv={} ws={}) after_unload=(priv={} ws={}) post_warmup_priv_growth={}B",
+            before_idle.0,
+            before_idle.1,
+            after_warmup.0,
+            after_warmup.1,
+            lazy_load_delta,
+            after_20.0,
+            after_20.1,
+            after_unload.0,
+            after_unload.1,
+            growth
         );
         assert!(
             growth <= 256 * 1024,
-            "unexpected private memory growth after 20 overlay cycles: {growth} bytes"
+            "unexpected private memory growth after 20 overlay+mag cycles: {growth} bytes"
         );
     }
 }

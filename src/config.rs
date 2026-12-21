@@ -38,13 +38,19 @@ pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 ///   v7 big-shake sensitivity). Untouched v8 `max_scale = 4.0` upgrades in
 ///   memory to `3.5` without rewriting files; custom overrides and explicit
 ///   v9 choices are preserved verbatim.
-pub const CONFIG_VERSION: u32 = 9;
+/// * v10: adds `hide_cursor_during_pop` (default `true`) using Windows'
+///   DWM-level `Magnification.dll` (`MagShowSystemCursor`) to eliminate the
+///   duplicate 1x system cursor underneath the enlarged overlay. Missing keys
+///   in v1–v9 configs default to `true` in memory without rewriting v2–v9
+///   files on disk; explicit user overrides are preserved verbatim.
+pub const CONFIG_VERSION: u32 = 10;
 
 pub const DEFAULT_MAX_SCALE: f32 = 3.5;
 pub const DEFAULT_GROW_MS: u32 = 150;
 pub const DEFAULT_HOLD_MS: u32 = 550;
 pub const DEFAULT_SHRINK_MS: u32 = 240;
 pub const DEFAULT_ARROW_ONLY_POP: bool = true;
+pub const DEFAULT_HIDE_CURSOR_DURING_POP: bool = true;
 pub const DEFAULT_DROP_SHADOW: bool = false;
 pub const DEFAULT_SUPPRESS_GAMES: bool = true;
 
@@ -108,6 +114,11 @@ pub struct Config {
     /// `IDC_ARROW` / `OCR_NORMAL` handle instead of rejecting or aborting.
     /// Hidden/null cursors always skip/abort cleanly.
     pub arrow_only_pop: bool,
+    /// Hide the 1x system cursor during an active pop via Windows'
+    /// `Magnification.dll` (`MagShowSystemCursor`) so no duplicate cursor sits
+    /// underneath the enlarged overlay. Automatically bypassed while Windows
+    /// Magnifier (`MagUIClass`) is running. Default: `true`.
+    pub hide_cursor_during_pop: bool,
     /// Opt-in alpha-derived soft drop shadow behind the enlarged cursor.
     /// Default: `false` so cursor packs with baked-in shadows never double-shadow.
     pub drop_shadow: bool,
@@ -131,6 +142,7 @@ impl Default for Config {
             hold_ms: DEFAULT_HOLD_MS,
             shrink_ms: DEFAULT_SHRINK_MS,
             arrow_only_pop: DEFAULT_ARROW_ONLY_POP,
+            hide_cursor_during_pop: DEFAULT_HIDE_CURSOR_DURING_POP,
             drop_shadow: DEFAULT_DROP_SHADOW,
             suppress_games: DEFAULT_SUPPRESS_GAMES,
             sensitivity: Sensitivity::default(),
@@ -390,8 +402,8 @@ pub fn render_toml(cfg: &Config) -> String {
     s.push_str("# Edit, save, then choose \"Reload Config\" from the tray menu.\n\n");
 
     s.push_str("# Config schema version. Files without this key hold v1 thresholds;\n");
-    s.push_str("# legacy defaults are upgraded on load, then written as v9 with\n");
-    s.push_str("# 150/550/240 ms timings, 3.5x scale, big-shake defaults, and opt-in drop_shadow.\n");
+    s.push_str("# legacy defaults are upgraded on load, then written as v10 with\n");
+    s.push_str("# 150/550/240 ms timings, 3.5x scale, hide_cursor_during_pop, and opt-in drop_shadow.\n");
     let _ = writeln!(s, "config_version = {}", CONFIG_VERSION);
     s.push('\n');
     let _ = writeln!(s, "# Master switch (the tray menu can also pause/resume).");
@@ -410,6 +422,10 @@ pub fn render_toml(cfg: &Config) -> String {
     s.push_str("# When true, shaking over or crossing text I-beams, link hands, or other\n");
     s.push_str("# visible non-arrow cursors substitutes IDC_ARROW (never grows an I-beam).\n");
     let _ = writeln!(s, "arrow_only_pop = {}", cfg.arrow_only_pop);
+    s.push('\n');
+    s.push_str("# Hide the 1x system cursor during a pop via Magnification.dll so no duplicate\n");
+    s.push_str("# sits beneath the overlay (auto-bypassed while Windows Magnifier is running).\n");
+    let _ = writeln!(s, "hide_cursor_during_pop = {}", cfg.hide_cursor_during_pop);
     s.push('\n');
     s.push_str("# Opt-in soft drop shadow derived from the active cursor's alpha channel.\n");
     s.push_str("# Leave false if your cursor theme already includes baked-in shadows.\n");
@@ -507,13 +523,17 @@ mod tests {
     fn defaults_match_spec() {
         let c = Config::default();
         assert_eq!(c.config_version, Some(CONFIG_VERSION));
-        assert_eq!(c.config_version, Some(9));
+        assert_eq!(c.config_version, Some(10));
         assert!(c.enabled);
         assert_eq!(c.max_scale, 3.5);
         assert_eq!(c.grow_ms, 150);
         assert_eq!(c.hold_ms, 550);
         assert_eq!(c.shrink_ms, 240);
         assert!(c.arrow_only_pop, "arrow_only_pop defaults to true");
+        assert!(
+            c.hide_cursor_during_pop,
+            "hide_cursor_during_pop defaults to true"
+        );
         assert!(!c.drop_shadow, "drop_shadow defaults to false");
         assert!(c.suppress_games, "suppress_games defaults to true");
         assert_eq!(
@@ -542,12 +562,13 @@ mod tests {
         assert_eq!(cfg, Config::default());
 
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("config_version = 9"));
+        assert!(text.contains("config_version = 10"));
         assert!(text.contains("max_scale = 3.5"));
         assert!(text.contains("grow_ms = 150"));
         assert!(text.contains("hold_ms = 550"));
         assert!(text.contains("shrink_ms = 240"));
         assert!(text.contains("arrow_only_pop = true"));
+        assert!(text.contains("hide_cursor_during_pop = true"));
         assert!(text.contains("drop_shadow = false"));
         assert!(text.contains("suppress_games = true"));
         assert!(text.contains("Adobe Premiere Pro.exe"));
@@ -596,10 +617,11 @@ max_box_px = 120.0
         assert_eq!(cfg.hold_ms, 550, "legacy default hold_ms upgrades to 550 ms");
         assert_eq!(cfg.max_scale, 3.5, "default max_scale stays 3.5");
 
-        // The migrated file on disk now matches behaviour and is v9.
+        // The migrated file on disk now matches behaviour and is v10.
         let on_disk = fs::read_to_string(&path).unwrap();
-        assert!(on_disk.contains("config_version = 9"));
+        assert!(on_disk.contains("config_version = 10"));
         assert!(on_disk.contains("arrow_only_pop = true"));
+        assert!(on_disk.contains("hide_cursor_during_pop = true"));
         assert!(on_disk.contains("max_scale = 3.5"));
         assert!(on_disk.contains("grow_ms = 150"));
         assert!(on_disk.contains("hold_ms = 550"));
@@ -715,7 +737,7 @@ max_box_px = 120.0
         assert_eq!(cfg.sensitivity, Sensitivity::default());
 
         let rendered = render_toml(&cfg);
-        assert!(rendered.contains("config_version = 9"));
+        assert!(rendered.contains("config_version = 10"));
         assert!(rendered.contains("arrow_only_pop = false"));
         assert_eq!(parse(&rendered).unwrap(), cfg);
     }
@@ -759,16 +781,17 @@ max_box_px = 120.0
             let v5 = parse(&format!("config_version = 5\nhold_ms = {explicit}\n")).unwrap();
             assert_eq!(v5.hold_ms, explicit, "explicit {explicit} in v5 is a user value");
             let rendered = render_toml(&v5);
-            assert!(rendered.contains("config_version = 9"));
+            assert!(rendered.contains("config_version = 10"));
             assert!(rendered.contains(&format!("hold_ms = {explicit}")));
             assert_eq!(parse(&rendered).unwrap().hold_ms, explicit);
         }
 
-        assert_eq!(CONFIG_VERSION, 9);
+        assert_eq!(CONFIG_VERSION, 10);
         assert_eq!(DEFAULT_MAX_SCALE, 3.5);
         assert_eq!(DEFAULT_GROW_MS, 150);
         assert_eq!(DEFAULT_HOLD_MS, 550);
         assert_eq!(DEFAULT_SHRINK_MS, 240);
+        assert!(DEFAULT_HIDE_CURSOR_DURING_POP);
         let fresh = parse(&render_toml(&Config::default())).unwrap();
         assert_eq!(fresh.max_scale, 3.5);
         assert_eq!(fresh.grow_ms, 150);
@@ -854,7 +877,7 @@ shrink_ms = 230
         fs::write(&path, untouched_v7).unwrap();
         let (cfg, created) = load_or_create(&path).unwrap();
         assert!(!created);
-        assert_eq!(cfg.config_version, Some(9));
+        assert_eq!(cfg.config_version, Some(10));
         assert_eq!(cfg.max_scale, 3.5);
         assert_eq!(cfg.grow_ms, 150);
         assert_eq!(cfg.hold_ms, 550);
@@ -901,7 +924,7 @@ shrink_ms = 240
         fs::write(&path, untouched_v8).unwrap();
         let (cfg, created) = load_or_create(&path).unwrap();
         assert!(!created);
-        assert_eq!(cfg.config_version, Some(9));
+        assert_eq!(cfg.config_version, Some(10));
         assert_eq!(cfg.max_scale, 3.5, "untouched v8 max_scale 4.0 -> 3.5 in memory");
         assert_eq!(cfg.grow_ms, 150);
         assert_eq!(cfg.hold_ms, 550);
@@ -1023,6 +1046,7 @@ shrink_ms = 240
         cfg.max_scale = 2.25;
         cfg.hold_ms = 600;
         cfg.arrow_only_pop = false;
+        cfg.hide_cursor_during_pop = false;
         cfg.suppress_games = false;
         cfg.ignore_apps = vec!["obs64.exe".into(), "My \"Game\".exe".into()];
         cfg.sensitivity.min_reversals = 6;
@@ -1118,6 +1142,63 @@ shrink_ms = 240
         let err = load_or_create(&path).expect_err("oversized config must error");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::metadata(&path).unwrap().len(), oversized.len() as u64);
+    }
+
+    #[test]
+    fn v10_hide_cursor_during_pop_defaults_true_and_preserves_overrides() {
+        assert!(DEFAULT_HIDE_CURSOR_DURING_POP);
+        assert!(Config::default().hide_cursor_during_pop);
+        assert_eq!(CONFIG_VERSION, 10);
+
+        for version in [8u32, 9] {
+            let tmp = TempDir::new("cfg-v10-default");
+            let path = tmp.path().join("config.toml");
+            let text = format!(
+                "# existing v{version} file\nconfig_version = {version}\nmax_scale = 3.5\n"
+            );
+            fs::write(&path, &text).unwrap();
+
+            let (cfg, created) = load_or_create(&path).unwrap();
+            assert!(!created);
+            assert_eq!(cfg.config_version, Some(10));
+            assert!(
+                cfg.hide_cursor_during_pop,
+                "v{version} missing hide_cursor_during_pop defaults to true in memory"
+            );
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                text,
+                "v{version} file must not be rewritten on load"
+            );
+        }
+
+        for version in [8u32, 9, 10] {
+            let tmp = TempDir::new("cfg-v10-false");
+            let path = tmp.path().join("config.toml");
+            let text = format!(
+                "config_version = {version}\nhide_cursor_during_pop = false\nmax_scale = 3.25\n"
+            );
+            fs::write(&path, &text).unwrap();
+
+            let (cfg, created) = load_or_create(&path).unwrap();
+            assert!(!created);
+            assert_eq!(cfg.config_version, Some(10));
+            assert!(
+                !cfg.hide_cursor_during_pop,
+                "v{version} explicit false override must be preserved"
+            );
+            assert_eq!(cfg.max_scale, 3.25);
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                text,
+                "v{version} file with explicit override must not be rewritten"
+            );
+
+            let rendered = render_toml(&cfg);
+            assert!(rendered.contains("config_version = 10"));
+            assert!(rendered.contains("hide_cursor_during_pop = false"));
+            assert_eq!(parse(&rendered).unwrap(), cfg);
+        }
     }
 
     #[test]

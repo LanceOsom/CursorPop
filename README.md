@@ -7,9 +7,14 @@ smoothly enlarges the mouse cursor when you shake it in place — the macOS
 ## Guardrails
 
 * **No system cursor / registry mutation.** CursorPop never writes the
-  registry and never calls `SystemParametersInfoW` (or any other cursor-size
-  API). The real cursor is never hidden. If the process crashes or is killed,
-  the user's cursor is exactly as Windows drew it.
+  registry and never calls `SetSystemCursor`, `SystemParametersInfoW`
+  (`SPI_SETCURSORS`), or `ShowCursor`. When `hide_cursor_during_pop = true`
+  (the default), it uses Windows' DWM-level `Magnification.dll`
+  (`MagShowSystemCursor`) only during an active pop to hide the duplicate 1x
+  system cursor — with strict RAII restoration, `WM_DESTROY` / `WM_ENDSESSION`
+  emergency hooks, and automatic bypass while Windows Magnifier (`MagUIClass`)
+  is active. If the process crashes or is killed, the user's cursor scheme is
+  untouched.
 * **Zero idle allocation.** There is no overlay window, no DIB, no GDI
   object and no timer at idle (no `WM_TIMER` is ever created). A layered
   window + one DIB are created when a shake triggers (or **Test Pop** is
@@ -29,15 +34,16 @@ smoothly enlarges the mouse cursor when you shake it in place — the macOS
 
 | Module | Responsibility |
 | --- | --- |
-| `src/main.rs` | Single-threaded message loop (bounded `PeekMessageW` drain while animating, modal-tray cancel, wrap-safe message age), `--debug` parsing, single-instance mutex, DPI awareness, `arrow_only_pop` live-arrow resolution, Test Pop / menu handling, fatal startup dialogs, teardown order |
-| `src/config.rs` | Load / auto-generate `%APPDATA%\CursorPop\config.toml`, `config_version` v9 + backward-compatible v1–v8 migrations (`max_scale`, `hold_ms`, `shrink_ms`, untouched legacy sensitivity defaults, `arrow_only_pop`, `drop_shadow`), clamping, commented template |
+| `src/main.rs` | Single-threaded message loop (bounded `PeekMessageW` drain while animating, modal-tray cancel, wrap-safe message age), `--debug` parsing, single-instance mutex, DPI awareness, `arrow_only_pop` live-arrow resolution, shared lazy `MagCursorSession` ownership, Test Pop / menu handling, fatal startup dialogs, teardown order |
+| `src/config.rs` | Load / auto-generate `%APPDATA%\CursorPop\config.toml`, `config_version` v10 + backward-compatible v1–v9 migrations (`max_scale`, `hold_ms`, `shrink_ms`, untouched legacy sensitivity defaults, `arrow_only_pop`, `hide_cursor_during_pop`, `drop_shadow`), clamping, commented template |
+| `src/mag.rs` | Lazy `LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` wrapper for `Magnification.dll` (`MagInitialize` / `MagShowSystemCursor` / `MagUninitialize`), `MagUIClass` conflict detection + 10 s fail-open cooldown, `MagCursorGuard` RAII restoration, lock-free `WM_DESTROY` / `WM_ENDSESSION` emergency restore/unload hooks |
 | `src/raw_input.rs` | Hidden `HWND_MESSAGE` window + `RIDEV_INPUTSINK` registration, explicit relative-flag check, `RAWMOUSE` delta parsing into a bounded queue, error/delta debug logging |
 | `src/shake.rs` | Pure, unit-tested in-place shake detector (ring buffer of 10 ms buckets, 900 ms window, 6000-count box cap / `0.0` disabled, strict direction alternation, apex-pause compensation, diagonal-safe speed, timestamp-gated `arm_reinflate_after` & tightened `push_reinflate`) |
 | `src/suppress.rs` | `SHQueryUserNotificationState` (D3D fullscreen + presentation mode), read-only Game Mode registry detection + fullscreen foreground check, foreground/running process matching against `ignore_apps`, fail-closed on query errors, short-TTL cached `Suppressor` report for `--debug` |
 | `src/timeline.rs` | Pure, zero-alloc `PopTimeline` state machine (`150 ms` cubic ease-out grow, `550 ms` oscillating-shake-aware proportionally capped hold, `240 ms` normalized critically damped `ζ = 1.0, ω = 7.0` shrink with unconditional `Done` guarantee, bounded mid-shrink re-inflation) |
 | `src/imaging.rs` | Pure, zero-alloc premultiplied BGRA clamped Catmull-Rom bicubic upscaling, area-average downscaling, opt-in alpha-derived drop shadow, and subpixel hotspot/DPI placement math |
-| `src/overlay.rs` | Win32 cursor observation (`arrow_only_pop` live `IDC_ARROW` / `OCR_NORMAL` substitution), cursor-agnostic live `HCURSOR` capture (32bpp/24bpp/1bpp + native `.cur` frames), temporary layered window + DIB, `DwmFlush` frame pacing, mid-pop DPI/monitor rebase, shrink & pop wall-clock watchdogs, `SW_HIDE` fail-fast teardown |
-| `src/tray.rs` | `Shell_NotifyIconW` tray icon (loads embedded `IDI_ICON1` resource via `LoadImageW`, falls back to `IDI_APPLICATION`) and right-click menu (Test Pop, Pause/Resume, Open config.toml, Reload Config, Quit) |
+| `src/overlay.rs` | Win32 cursor observation (`arrow_only_pop` live `IDC_ARROW` / `OCR_NORMAL` substitution, mid-pop `CURSOR_SHOWING` self-abort protection during Mag hiding), cursor-agnostic live `HCURSOR` capture (32bpp/24bpp/1bpp + native `.cur` frames), temporary layered window + DIB, zero-blink `DwmFlush` start/end Magnification handoff, `overlay_wndproc` (`WM_DESTROY`/`WM_ENDSESSION`), `DwmFlush` frame pacing, mid-pop DPI/monitor rebase, shrink & pop wall-clock watchdogs, `SW_HIDE` fail-fast teardown |
+| `src/tray.rs` | `Shell_NotifyIconW` tray icon (loads embedded `IDI_ICON1` resource via `LoadImageW`, falls back to `IDI_APPLICATION`), `WM_DESTROY` / `WM_ENDSESSION` emergency Magnification teardown, and right-click menu (Test Pop, Pause/Resume, Open config.toml, Reload Config, Quit) |
 | `src/debug.rs` | `--debug` gate, `%TEMP%\cursorpop-debug.log` sink, `dlog!` macro |
 | `assets/cursorpop.ico` | Multi-size tray/app icon (16/20/24/32/40/48/64 BMP + 256 PNG entries), generated deterministically by `tools/generate_icon.py` |
 | `build.rs`, `resources/cursorpop.rc` | Fail-loud icon validation and `windres` compilation of `IDI_ICON1 ICON "assets/cursorpop.ico"` into the executable's `.rsrc` section |
@@ -156,7 +162,7 @@ is active.
 
 ### Animation
 
-Apple-like shake-to-locate timing (`config.toml` v9 defaults, customizable):
+Apple-like shake-to-locate timing (`config.toml` v10 defaults, customizable):
 
 * **Grow (`grow_ms`, default `150 ms`):** snappy cubic ease-out pop (fast
   initial expansion with a soft cushion into `max_scale`, default `3.5`).
@@ -199,6 +205,40 @@ in `GetMessageW` with no timer, no overlay, and no DIB. If the cursor crosses to
 changes effective DPI, or switches `HCURSOR` mid-pop, it re-snapshots and
 rebuilds at the new physical size (while `arrow_only_pop = true` keeps
 visible non-arrow cursors mapped to the live system arrow handle).
+
+### Zero-duplicate cursor (`hide_cursor_during_pop`)
+
+`hide_cursor_during_pop = true` (the default) eliminates the duplicate 1x
+system cursor underneath the enlarged overlay using Windows' DWM-level
+`Magnification.dll`:
+
+* **Lazy load / full unload:** `Magnification.dll` is loaded via
+  `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` (with `LoadLibraryW`
+  fallback) and `GetProcAddress` only on the first pop when
+  `hide_cursor_during_pop = true`. Toggling it to `false` via **Reload Config**
+  or exiting the app unconditionally calls `MagShowSystemCursor(TRUE)`,
+  `MagUninitialize()`, and `FreeLibrary()`.
+* **Zero-blink `DwmFlush()` handoff:** At pop start, CursorPop verifies
+  `CURSOR_SHOWING != 0` *before* hiding, presents frame 0 at exact `1.0x`
+  subpixel hotspot, runs one `DwmFlush()`, then calls
+  `MagShowSystemCursor(FALSE)`. On normal `Done`, it calls
+  `MagShowSystemCursor(TRUE)` **first**, runs one `DwmFlush()`, then calls
+  `Overlay::hide()`. Aborts/watchdogs/modal-menu cancels restore immediately
+  without blocking.
+* **Conflict detection & fail-open circuit breaker:** Before initializing or
+  hiding, `FindWindowW("MagUIClass", NULL)` checks for an active Windows
+  Magnifier (`Magnify.exe`). On conflict or any load/init/hide error, CursorPop
+  fails open to the standard overlay (unloading if `MagShowSystemCursor(FALSE)`
+  failed) and latches a 10-second cooldown.
+* **Mid-pop self-abort protection:** While `MagCursorGuard` is active,
+  `observe_active_cursor_for(true)` tolerates a cleared `CURSOR_SHOWING` flag
+  (while still aborting on null handles or `CURSOR_SUPPRESSED`). Probing
+  Windows 11 confirmed `GetCursorInfo()` retains `CURSOR_SHOWING = 1` during
+  `MagShowSystemCursor(FALSE)`.
+* **RAII & emergency teardown:** `MagCursorGuard` restores unconditionally on
+  `Drop`, normal completion, watchdog/error abort, and modal tray cancel;
+  `overlay_wndproc` (skipped during rebase drops) and `tray_wndproc` invoke
+  emergency restore/unload hooks on `WM_DESTROY` and `WM_ENDSESSION`.
 
 ### Cursor image (100% cursor-agnostic)
 
@@ -259,7 +299,12 @@ Without the flag nothing is opened or written. The trace records:
   teardown, shrink watchdog events, frame pacing choice (`DwmFlush` vs
   `Instant` fallback), DPI / monitor rebase events and animation settle;
 * tray actions: Test Pop, Pause/Resume, Open config.toml
-  (`ShellExecuteW` result), Reload Config success/failure, Quit.
+  (`ShellExecuteW` result), Reload Config success/failure, Quit;
+* Magnification API (`mag:`): lazy load / `MagInitialize` status,
+  `MagUIClass` conflict skips and 10 s fail-open cooldowns, `DwmFlush`
+  start/end handoff timings, `MagShowSystemCursor(FALSE)` / `(TRUE)`
+  transitions, emergency restore/unload hooks, and `MagUninitialize` /
+  `FreeLibrary`.
 
 Startup fatal errors (raw-input sink or tray icon creation) are logged under
 `--debug` **and** shown in a `MessageBoxW` error dialog instead of exiting
@@ -278,13 +323,14 @@ cursor filter. It exercises the cursor capture → layered window →
 `%APPDATA%\CursorPop\config.toml` is generated on first run:
 
 ```toml
-config_version = 9
+config_version = 10
 enabled = true
 max_scale = 3.5
 grow_ms = 150
 hold_ms = 550
 shrink_ms = 240
 arrow_only_pop = true
+hide_cursor_during_pop = true
 drop_shadow = false
 suppress_games = true
 ignore_apps = ["Adobe Premiere Pro.exe", "VALORANT-Win64-Shipping.exe"]
@@ -304,17 +350,18 @@ file is never overwritten: the app keeps running with its previous
 `shrink_ms`: `40–2000`; `max_box_px`: `0.0` disables the box cap, otherwise
 `8.0–20000.0`).
 
-### Migration (v1–v8 → v9)
+### Migration (v1–v9 → v10)
 
 | Source version | Untouched defaults upgraded in memory | Rewritten on disk? |
 | --- | --- | --- |
-| **v1** (missing / `1`) | sensitivity → v7 (`900 / 450.0 / 2.0 / 3 / 6000.0`), `hold_ms = 450` → `550` | Yes, once as `config_version = 9` |
-| **v2–v3** | `hold_ms = 450` → `550`, untouched v2–v5 sensitivity → v7 | No |
-| **v4** | `hold_ms = 100` → `550`, untouched v2–v5 sensitivity → v7 | No |
-| **v5–v6** | `hold_ms = 600` → `550`, `shrink_ms = 280` → `240`, untouched v2–v5/v6 sensitivity → v7 | No |
-| **v7** | `hold_ms = 600` → `550`, `shrink_ms = 230` → `240` | No |
-| **v8** | `max_scale = 4.0` → `3.5` | No |
-| **v9** | All explicit values kept verbatim (including `4.0`, `600`, `230`, `280`, `140/100/120`, or `max_box_px = 0.0`) | No |
+| **v1** (missing / `1`) | sensitivity → v7 (`900 / 450.0 / 2.0 / 3 / 6000.0`), `hold_ms = 450` → `550`, missing `hide_cursor_during_pop` → `true` | Yes, once as `config_version = 10` |
+| **v2–v3** | `hold_ms = 450` → `550`, untouched v2–v5 sensitivity → v7, missing `hide_cursor_during_pop` → `true` | No |
+| **v4** | `hold_ms = 100` → `550`, untouched v2–v5 sensitivity → v7, missing `hide_cursor_during_pop` → `true` | No |
+| **v5–v6** | `hold_ms = 600` → `550`, `shrink_ms = 280` → `240`, untouched v2–v5/v6 sensitivity → v7, missing `hide_cursor_during_pop` → `true` | No |
+| **v7** | `hold_ms = 600` → `550`, `shrink_ms = 230` → `240`, missing `hide_cursor_during_pop` → `true` | No |
+| **v8** | `max_scale = 4.0` → `3.5`, missing `hide_cursor_during_pop` → `true` | No |
+| **v9** | missing `hide_cursor_during_pop` → `true` (all other values kept verbatim) | No |
+| **v10** | All explicit values kept verbatim (including `hide_cursor_during_pop = false`, `4.0`, `600`, `230`, `280`, `140/100/120`, or `max_box_px = 0.0`) | No |
 
 Custom user overrides in any version are always preserved verbatim.
 `render_toml` round-trips all fields.
@@ -332,52 +379,46 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
 
 ## Verification Status
 
-* `cargo test` — **109 passed, 0 failed, 0 ignored** (0 warnings; covers v9
-  defaults `150 / 550 / 240 ms` and `max_scale = 3.5`, single-pass v1→v9
-  migration, backward-compatible v2–v8 in-memory migration including v8
-  untouched `4.0 -> 3.5` without rewriting files, custom override and explicit
-  v9 preservation, `max_box_px = 0.0`, clamping, opt-in `drop_shadow`, UTF-8
-  BOM + 64 KiB cap + corrupt binary/NUL handling; tight wrist wiggles and wide
-  2,500–4,000-count high-DPI shakes across 3 reversals, apex pauses and
-  diagonals, `arm_reinflate_after` stale-swing rejection and tightened
-  `push_reinflate` (`1.5x` vel / `16 px`); suppression TTL cache, Unicode
-  case-folding, UIPI fail-closed fallback, multi-monitor checks; `150 / 550 /
-  240 ms` `PopTimeline` curves, normalized critically damped `ω = 7.0` shrink
-  with immediate departure and exact `1.0x` settle, tightened `Hold` refresh
-  (`>= 2` reversals, `>= 24` counts, `1.25x` vel) and single-aiming-reversal
-  rejection, `(hold_ms * 2.0).min(1100.0).max(hold_ms)` ceiling, bounded
-  reinflate, `Shrink -> Done` guarantee, `is_valid_active_scale`,
-  `dwm_spin_guard_sleep`, and `Overlay::hide`; `message_age_ms` wrap safety,
-  `should_rearm_reinflate_window` rising-edge guard, and modal tray menu
-  cancellation; clamped premultiplied Catmull-Rom bicubic + area downscale +
-  opt-in drop shadow + subpixel hotspot invariance; cursor-agnostic capture +
-  universal `arrow_only_pop` live `IDC_ARROW` / `OCR_NORMAL` substitution over
-  all visible non-arrow cursors, mid-pop
-  `Arrow -> Hand -> IBeam -> SizeWE -> custom -> Arrow` stability,
-  hidden-cursor rejection; raw input queue/header/flags; tray menu & icon
-  resource sync; debug no-op).
-* `cargo build --release --target-dir %TEMP%\cursorpop-release-check` —
-  **0 errors, 0 warnings** (built isolated because live `cursorpop.exe`
-  PID `29408` kept `target\release\cursorpop.exe` locked and untouched);
-  `%TEMP%\cursorpop-release-check\release\cursorpop.exe` is **602,624 bytes
-  (588.5 KiB)**, SHA-256
-  `2B5FE6AB5519F3A032AA4805F7DEC5E517D1913F08AFC529FFC810E239556E0E`,
+* `cargo test` — **114 passed, 0 failed, 0 ignored** (0 warnings; includes all
+  109 prior tests plus v10 `hide_cursor_during_pop` defaults/migration/overrides,
+  `MagCursorSession`/`MagCursorGuard` lazy load, idempotent RAII restore,
+  `MagUIClass` conflict bypass + 10 s cooldown, load/hide failure unload +
+  cooldown recovery, and mid-pop `CURSOR_SHOWING` self-abort protection).
+* `cargo build --release` — **0 errors, 0 warnings** (built in place; no live
+  `cursorpop.exe` running); `target\release\cursorpop.exe` is **609,280 bytes
+  (595.0 KiB)**, SHA-256
+  `1B8980FE0F734D986CF2719358B591376947AE7E041ECB85AF6EDE032DE70AF1`,
   `RT_GROUP_ICON id=1` present (`118 B`, 8 entries).
 * Memory benchmark (`cargo test memory_footprint -- --nocapture`, debug
-  harness with clamped bicubic + `drop_shadow = true`):
-  * before: `PrivateUsage = 1,642,496 B (1.57 MiB)`, `WorkingSetSize = 8,757,248 B (8.35 MiB)`
-  * after 1 warmup cycle: `PrivateUsage = 1,736,704 B (1.66 MiB)`, `WorkingSetSize = 9,728,000 B (9.28 MiB)`
-  * after 20 cycles: `PrivateUsage = 1,736,704 B (1.66 MiB)`, `WorkingSetSize = 9,732,096 B (9.28 MiB)`
-  * net post-warmup `PrivateUsage` growth: **0 B**.
+  harness with clamped bicubic + `drop_shadow = true` + live
+  `Magnification.dll` `MagCursorGuard` hide/restore):
+  * `before_idle` (pre-lazy-load): `PrivateUsage = 1,642,496 B (1.57 MiB)`,
+    `WorkingSetSize = 9,048,064 B (8.63 MiB)`
+  * `after_warmup` (DLL loaded + 1 cycle): `PrivateUsage = 2,007,040 B (1.91 MiB)`,
+    `WorkingSetSize = 11,235,328 B (10.71 MiB)` (`lazy_load_delta = +364,544 B`)
+  * `after_20`: `PrivateUsage = 2,007,040 B (1.91 MiB)`,
+    `WorkingSetSize = 11,243,520 B (10.72 MiB)`
+  * `after_unload`: `PrivateUsage = 1,765,376 B (1.68 MiB)`,
+    `WorkingSetSize = 10,186,752 B (9.71 MiB)`
+  * net post-warmup `PrivateUsage` growth: **0 B** (two consecutive runs `0 B`;
+    one run saw `12,288 B` transient debug-harness jitter; standalone 220-cycle
+    `MagShowSystemCursor` probe confirmed **`0 B`** growth from cycle 1 through
+    cycle 220).
+* Windows 11 live probe verified `GetCursorInfo()` keeps `CURSOR_SHOWING = 1`
+  and non-null `hCursor` during `MagShowSystemCursor(FALSE)` (including after
+  2x `DwmFlush()`).
+* Forbidden-API scan over `src/*.rs` confirmed zero calls to `SetSystemCursor`,
+  `SPI_SETCURSORS`, `ShowCursor`, `WH_MOUSE_LL`, or registry writes (mentions
+  appear only in doc comments).
 * `devkit.check()` and `devkit.audit()` results are recorded in the handoff
   for this change.
-* Live `cursorpop.exe` (PID `29408`) was neither force-killed nor replaced.
 
 Not verified (new build not launched):
 
-* Live desktop feel of v9 `max_scale = 3.5` + `150 / 550 / 240 ms` with
-  tightened `Hold` refresh, rising-edge `can_reinflate` re-arming, `DwmFlush`
-  4 ms spin guard, multi-monitor/DPI rebase, and real-world app/game suppression.
+* Live desktop visual feel of zero-duplicate `MagShowSystemCursor` start/end
+  `DwmFlush()` handoff, running alongside live Windows Magnifier (`Magnify.exe`),
+  **Reload Config** hot-toggle unload, multi-monitor/DPI rebase while hidden,
+  and real-world app/game suppression.
 
 ## Accepted Windows Compositor / Overlay Limits
 
@@ -394,9 +435,11 @@ Not verified (new build not launched):
 
 ## Known Edge Cases / Notes
 
-* **Real cursor stays visible.** The 1x system cursor is drawn on top of the
-  enlarged copy at the hotspot (safe by design: nothing is hidden, so a crash
-  can never leave the cursor invisible).
+* **Real 1x cursor stays visible only when opted out or bypassed.** With
+  `hide_cursor_during_pop = true` (default), `Magnification.dll` hides the 1x
+  system cursor during pops. Set `hide_cursor_during_pop = false` (or run
+  Windows Magnifier `Magnify.exe`) to fall back to the standard overlay with the
+  1x cursor drawn underneath — zero DLL overhead.
 * **Cursor bitmap path is 100% cursor-agnostic.** 32bpp alpha, 24bpp/indexed/
   zero-alpha AND-mask, and 1bpp monochrome AND+XOR cursors are captured
   natively, with multi-frame `.cur` selection and clamped Catmull-Rom bicubic

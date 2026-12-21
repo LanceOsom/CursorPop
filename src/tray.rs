@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, HICON,
     IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MF_SEPARATOR, MF_STRING, SM_CXSMICON,
     SM_CYSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    WM_DESTROY, WM_ENDSESSION, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 
 use crate::dlog;
@@ -282,6 +282,19 @@ unsafe extern "system" fn tray_wndproc(
         WM_CLOSE => {
             PostQuitMessage(0);
             0
+        }
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                crate::mag::emergency_unload("tray WM_ENDSESSION");
+                PostQuitMessage(0);
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_DESTROY => {
+            crate::mag::emergency_unload("tray WM_DESTROY");
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }

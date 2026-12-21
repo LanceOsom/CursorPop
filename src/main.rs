@@ -21,6 +21,7 @@
 mod config;
 mod debug;
 mod imaging;
+mod mag;
 mod overlay;
 mod raw_input;
 mod shake;
@@ -28,10 +29,12 @@ mod suppress;
 mod timeline;
 mod tray;
 
+use std::cell::RefCell;
 use std::io;
 use std::mem::zeroed;
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
@@ -209,13 +212,14 @@ fn run() {
     };
 
     dlog!(
-        "main: startup complete - sink hwnd=0x{:X}, tray hwnd=0x{:X}, enabled={}, max_scale={}, hold_ms={}, arrow_only_pop={}, suppress_games={}",
+        "main: startup complete - sink hwnd=0x{:X}, tray hwnd=0x{:X}, enabled={}, max_scale={}, hold_ms={}, arrow_only_pop={}, hide_cursor_during_pop={}, suppress_games={}",
         sink.hwnd() as usize,
         tray.hwnd() as usize,
         cfg.enabled,
         cfg.max_scale,
         cfg.hold_ms,
         cfg.arrow_only_pop,
+        cfg.hide_cursor_during_pop,
         cfg.suppress_games
     );
     let mut suppressor = suppress::Suppressor::default();
@@ -233,6 +237,7 @@ fn run() {
     let sink_hwnd = sink.hwnd();
     let tray_hwnd = tray.hwnd();
     let mut detector = ShakeDetector::new(&cfg.sensitivity);
+    let mag_session = mag::MagCursorSession::new_shared();
     let mut animator: Option<overlay::Animator> = None;
     let mut last_anim_end_ms: u64 = 0;
     // Debug-only throttling state; untouched (and allocation-free) unless
@@ -323,7 +328,9 @@ fn run() {
                                 a.notify_motion(d.dx as f32, d.dy as f32, d.t_ms);
                                 if a.can_reinflate() {
                                     if detector.push_reinflate(d.dx as f32, d.dy as f32, d.t_ms) {
-                                        let obs = overlay::observe_active_cursor();
+                                        let obs = overlay::observe_active_cursor_for(
+                                            a.is_hiding_system_cursor(),
+                                        );
                                         match obs.resolve(cfg.arrow_only_pop) {
                                             overlay::CursorResolution::Hidden => {
                                                 overlay::log_rejected_cursor("reinflate", &obs);
@@ -401,6 +408,7 @@ fn run() {
                                     &mut suppressor,
                                     &mut detector,
                                     &mut animator,
+                                    &mag_session,
                                     &mut last_anim_end_ms,
                                 );
                             });
@@ -445,7 +453,13 @@ fn run() {
                                         obs.reason
                                     );
                                 }
-                                match overlay::Animator::start(pop_config(&cfg), false, now) {
+                                match overlay::Animator::start(
+                                    pop_config(&cfg),
+                                    false,
+                                    cfg.hide_cursor_during_pop,
+                                    Rc::clone(&mag_session),
+                                    now,
+                                ) {
                                     Ok(a) => {
                                         animator = Some(a);
                                         dlog!("tray: Test Pop started");
@@ -485,6 +499,12 @@ fn run() {
                                     cfg = fresh;
                                     if !cfg.enabled {
                                         animator = None;
+                                    }
+                                    if !cfg.hide_cursor_during_pop {
+                                        if let Some(a) = animator.as_mut() {
+                                            a.release_mag_cursor();
+                                        }
+                                        mag_session.borrow_mut().unload();
                                     }
                                     detector = ShakeDetector::new(&cfg.sensitivity);
                                     suppressor.invalidate();
@@ -579,8 +599,10 @@ fn run() {
         }
     }
 
-    // Deterministic teardown: overlay + GDI first, then tray icon, then sink.
+    // Deterministic teardown: overlay + mag cursor first, unload DLL, then tray/sink.
     drop(animator);
+    mag_session.borrow_mut().unload();
+    drop(mag_session);
     drop(tray);
     drop(sink);
 }
@@ -604,6 +626,7 @@ fn handle_shake_trigger(
     suppressor: &mut suppress::Suppressor,
     detector: &mut ShakeDetector,
     animator: &mut Option<overlay::Animator>,
+    mag_session: &Rc<RefCell<mag::MagCursorSession>>,
     last_anim_end_ms: &mut u64,
 ) {
     if now.saturating_sub(*last_anim_end_ms) < RETRIGGER_GUARD_MS {
@@ -637,7 +660,13 @@ fn handle_shake_trigger(
         return;
     }
 
-    match overlay::Animator::start(pop_config(cfg), cfg.arrow_only_pop, now) {
+    match overlay::Animator::start(
+        pop_config(cfg),
+        cfg.arrow_only_pop,
+        cfg.hide_cursor_during_pop,
+        Rc::clone(mag_session),
+        now,
+    ) {
         Ok(a) => {
             detector.commit_trigger(now);
             *animator = Some(a);
@@ -713,7 +742,7 @@ fn log_config(cfg: &Config) {
     }
     let s = &cfg.sensitivity;
     dlog!(
-        "config: version={:?} enabled={} max_scale={} grow_ms={} hold_ms={} shrink_ms={} arrow_only_pop={} drop_shadow={} suppress_games={} ignore_apps={:?}",
+        "config: version={:?} enabled={} max_scale={} grow_ms={} hold_ms={} shrink_ms={} arrow_only_pop={} hide_cursor_during_pop={} drop_shadow={} suppress_games={} ignore_apps={:?}",
         cfg.config_version,
         cfg.enabled,
         cfg.max_scale,
@@ -721,6 +750,7 @@ fn log_config(cfg: &Config) {
         cfg.hold_ms,
         cfg.shrink_ms,
         cfg.arrow_only_pop,
+        cfg.hide_cursor_during_pop,
         cfg.drop_shadow,
         cfg.suppress_games,
         cfg.ignore_apps
