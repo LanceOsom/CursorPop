@@ -105,6 +105,14 @@ pub struct ShakeDetector {
     last_trigger_ms: Option<u64>,
 }
 
+/// Horizontal-dominant diagonal distance for a bucket: preserves full speed on
+/// natural 15-35° wrist wiggles while capping `|dy|` at `|dx|` so fast
+/// vertical drags/scrolls with tiny X tremor can never inflate shake speed.
+#[inline]
+fn swing_dist(dx: f32, dy: f32) -> f32 {
+    dx.hypot(dy.abs().min(dx.abs()))
+}
+
 impl ShakeDetector {
     pub fn new(sensitivity: &Sensitivity) -> Self {
         Self::with_cooldown(sensitivity, 350)
@@ -157,24 +165,76 @@ impl ShakeDetector {
     }
 
     /// Like [`ShakeDetector::push`], but reports which gate rejected the
-    /// motion. Used by the `--debug` trace; cheap when logging is off.
+    /// motion and commits (clears buckets + arms cooldown) on `Triggered`.
+    #[cfg(test)]
     pub fn push_detailed(&mut self, dx: f32, dy: f32, t_ms: u64) -> PushOutcome {
+        let out = self.push_detailed_peek(dx, dy, t_ms);
+        if out == PushOutcome::Triggered {
+            self.commit_trigger(t_ms);
+        }
+        out
+    }
+
+    /// Evaluate a delta without clearing buffered buckets or arming cooldown on
+    /// `Triggered`. Call [`Self::commit_trigger`], [`Self::soft_reset_transient_filter`],
+    /// or [`Self::reset_all`] after deciding whether the trigger proceeds.
+    pub fn push_detailed_peek(&mut self, dx: f32, dy: f32, t_ms: u64) -> PushOutcome {
         if !self.ingest_delta(dx, dy, t_ms) {
             return PushOutcome::Idle;
         }
-        self.evaluate_with_reversals(t_ms, self.params.min_reversals, true)
+        self.evaluate_with_reversals(
+            t_ms,
+            self.params.min_reversals,
+            self.params.min_velocity,
+            0.0,
+            true,
+            false,
+        )
+    }
+
+    /// Commit a triggered shake: arm cooldown and clear buffered buckets.
+    pub fn commit_trigger(&mut self, now_ms: u64) {
+        self.last_trigger_ms = Some(now_ms);
+        self.buckets.clear();
+        self.segs.clear();
+    }
+
+    /// Partial reset when `arrow_only_pop` rejects a transient hover (e.g. a
+    /// quick wrist shake grazing a link or text field): clears cooldown and
+    /// retains only the trailing partial swing(s) so moving back onto an arrow
+    /// finishes the shake snappily without spamming logs while staying on a
+    /// non-arrow cursor.
+    pub fn soft_reset_transient_filter(&mut self) {
+        self.last_trigger_ms = None;
+        let keep_segs = self.params.min_reversals.saturating_sub(1).max(1);
+        if self.segs.len() > keep_segs {
+            let cut_idx = self.segs[self.segs.len() - keep_segs].first;
+            let drop_n = cut_idx.min(self.buckets.len());
+            for _ in 0..drop_n {
+                self.buckets.pop_front();
+            }
+        } else if !self.buckets.is_empty() {
+            // Drop at least the oldest bucket so the exact same buffer cannot
+            // immediately re-fire on a tiny delta.
+            self.buckets.pop_front();
+        }
+        self.segs.clear();
     }
 
     /// Shorter burst detector used only while the overlay is shrinking so a
-    /// follow-up shake smoothly re-inflates the cursor without needing 5 full
-    /// swings inside the 280 ms shrink window. Still rejects single flicks
-    /// and slow aiming.
+    /// deliberate follow-up shake smoothly re-inflates the cursor without
+    /// needing a full initial shake inside the 280 ms shrink window. Enforces
+    /// a stricter velocity and per-swing displacement floor so stopping-hand
+    /// deceleration or micro-jitter during `Shrink` can never falsely reinflate.
     pub fn push_reinflate(&mut self, dx: f32, dy: f32, t_ms: u64) -> bool {
         if !self.ingest_delta(dx, dy, t_ms) {
             return false;
         }
         let needed = self.params.min_reversals.min(2);
-        self.evaluate_with_reversals(t_ms, needed, false) == PushOutcome::Triggered
+        let min_vel = self.params.min_velocity * 1.15;
+        let min_swing_dist = (self.params.min_step_px * 3.0).max(12.0);
+        self.evaluate_with_reversals(t_ms, needed, min_vel, min_swing_dist, false, true)
+            == PushOutcome::Triggered
     }
 
     fn ingest_delta(&mut self, dx: f32, dy: f32, t_ms: u64) -> bool {
@@ -231,7 +291,10 @@ impl ShakeDetector {
         &mut self,
         now_ms: u64,
         min_reversals: usize,
+        min_velocity: f32,
+        min_swing_dist: f32,
         enforce_cooldown: bool,
+        clear_on_trigger: bool,
     ) -> PushOutcome {
         if enforce_cooldown {
             if let Some(last) = self.last_trigger_ms {
@@ -287,7 +350,7 @@ impl ShakeDetector {
                 let b = self.buckets[seg.first];
                 let next_t = self.buckets[seg.first + 1].t_ms;
                 let bucket_dur = next_t.saturating_sub(b.t_ms).max(BUCKET_MS) as f32;
-                if b.dx.abs() * 1000.0 / bucket_dur < self.params.min_velocity {
+                if swing_dist(b.dx, b.dy) * 1000.0 / bucket_dur < min_velocity {
                     seg.first += 1;
                 } else {
                     break;
@@ -300,17 +363,21 @@ impl ShakeDetector {
                 .skip(seg.first)
                 .take(seg.last - seg.first + 1)
             {
-                dist += b.dx.abs();
+                dist += swing_dist(b.dx, b.dy);
             }
             let start_t = self.buckets[seg.first].t_ms;
+            // Cap the trailing bucket's credited span to one nominal bucket
+            // width so a natural turnaround pause at the apex of a wrist flick
+            // does not dilute the preceding swing's velocity.
+            let last_end_t = self.buckets[seg.last].t_ms.saturating_add(BUCKET_MS);
             let end_t = if seg.last + 1 < n {
-                self.buckets[seg.last + 1].t_ms
+                self.buckets[seg.last + 1].t_ms.min(last_end_t)
             } else {
-                now_ms.max(start_t.saturating_add(BUCKET_MS))
+                now_ms.max(last_end_t).min(last_end_t.saturating_add(BUCKET_MS))
             };
             let dur_ms = end_t.saturating_sub(start_t).max(BUCKET_MS) as f32;
             seg.dist = dist;
-            seg.fast = dist * 1000.0 / dur_ms >= self.params.min_velocity;
+            seg.fast = dist >= min_swing_dist && dist * 1000.0 / dur_ms >= min_velocity;
             self.segs[k] = seg;
         }
 
@@ -370,11 +437,13 @@ impl ShakeDetector {
             };
         }
 
-        if enforce_cooldown {
-            self.last_trigger_ms = Some(now_ms);
+        if clear_on_trigger {
+            if enforce_cooldown {
+                self.last_trigger_ms = Some(now_ms);
+            }
+            self.buckets.clear();
+            self.segs.clear();
         }
-        self.buckets.clear();
-        self.segs.clear();
         PushOutcome::Triggered
     }
 }
@@ -490,9 +559,9 @@ mod tests {
 
     #[test]
     fn wiggle_too_slow_for_the_window_does_not_trigger() {
-        // 1.8 Hz is fast enough per swing (~860 counts/s) but five swings
-        // take ~1.4 s, far beyond the 750 ms window.
-        assert_eq!(realistic_wiggle(120.0, 1.8, 1, 3_000), None);
+        // 1.3 Hz is fast enough per swing (~624 counts/s) but four swings
+        // take > 1.1 s, far beyond the 750 ms window.
+        assert_eq!(realistic_wiggle(120.0, 1.3, 1, 3_000), None);
     }
 
     #[test]
@@ -510,9 +579,9 @@ mod tests {
         let seq = alternating_x(20, 14.0);
         let at = feed(&mut det, &seq, 12, 1_000);
         let at = at.expect("in-place shake must trigger");
-        // 4 reversals need 5 swings => no earlier than the 5th event.
-        assert!(at >= 4, "triggered suspiciously early at index {at}");
-        assert!(at <= 8, "triggered too late at index {at}");
+        // 3 reversals need 4 swings => no earlier than the 4th event (index 3).
+        assert!(at >= 3, "triggered suspiciously early at index {at}");
+        assert!(at <= 6, "triggered too late at index {at}");
     }
 
     #[test]
@@ -594,15 +663,14 @@ mod tests {
 
     #[test]
     fn too_few_reversals_do_not_trigger() {
-        // 4 segments = 3 reversals (< 4 required).
+        // 3 segments = 2 reversals (< 3 required).
         let mut det = default_detector();
-        let seq = alternating_x(4, 14.0);
+        let seq = alternating_x(3, 14.0);
         assert_eq!(feed(&mut det, &seq, 12, 0), None);
 
-        // One more swing (5 segments = 4 reversals) does trigger.
+        // One more swing (4 segments = 3 reversals) does trigger.
         let mut det = default_detector();
-        let seq = alternating_x(5, 14.0);
-        // 5th event lands 60 ms in; cooldown is irrelevant on first trigger.
+        let seq = alternating_x(4, 14.0);
         assert!(feed(&mut det, &seq, 12, 0).is_some());
     }
 
@@ -619,7 +687,7 @@ mod tests {
 
         // Control: the same motion without the gaps really is a shake.
         let mut det = default_detector();
-        let clean = alternating_x(5, 14.0);
+        let clean = alternating_x(4, 14.0);
         assert!(feed(&mut det, &clean, 12, 0).is_some());
     }
 
@@ -665,13 +733,13 @@ mod tests {
         }
 
         det.reset_all();
-        assert_eq!(feed(&mut det, &alternating_x(20, 14.0), 12, 100_000), Some(4));
+        assert_eq!(feed(&mut det, &alternating_x(20, 14.0), 12, 100_000), Some(3));
     }
 
     #[test]
     fn gaps_in_motion_break_the_shake() {
         // 2 swings, 900 ms pause (> 750 ms window), 3 more swings: the
-        // second burst alone has only 4 segments and the first has aged out.
+        // second burst alone has only 3 segments (< 4 needed) and the first has aged out.
         let mut det = default_detector();
         let mut t = 0u64;
         for i in 0..2 {
@@ -746,66 +814,53 @@ mod tests {
 
     #[test]
     fn slow_warmup_then_fast_burst_across_misaligned_buckets_800_dpi() {
-        // 800 DPI: slow drift (150 counts / 500 ms = 300 counts/s) sampled
-        // every 12 ms starting at t=...003 (off the 10 ms grid), then a
-        // +/-14 count (~1167 counts/s) burst at 12 ms. The drift tail and the
-        // first burst swing share one same-direction segment, so the burst's
-        // velocity must be measured over its fast suffix alone.
         let (events, burst_start) =
-            slow_drift_then_burst(150, 500, 12, 10_003, 5, 14.0, 12, 5);
+            slow_drift_then_burst(150, 500, 12, 10_003, 5, 14.0, 12, 4);
         let mut det = default_detector();
         let at = feed_timed(&mut det, &events).expect("follow-up fast burst must trigger");
         assert_eq!(
             at,
-            burst_start + 4 * 12,
-            "burst should only complete on its 5th swing"
+            burst_start + 3 * 12,
+            "burst should only complete on its 4th swing"
         );
     }
 
     #[test]
     fn slow_warmup_then_fast_burst_across_misaligned_buckets_1600_dpi() {
-        // 1600 DPI: slow drift (250 counts / 480 ms = 521 counts/s) sampled
+        // 1600 DPI: slow drift (190 counts / 480 ms = 396 counts/s < 450) sampled
         // off the 10 ms grid, then a +/-28 count (~2333 counts/s) burst.
         let (events, burst_start) =
-            slow_drift_then_burst(250, 480, 12, 10_003, 5, 28.0, 12, 5);
+            slow_drift_then_burst(190, 480, 12, 10_003, 5, 28.0, 12, 4);
         let mut det = default_detector();
         let at = feed_timed(&mut det, &events).expect("follow-up fast burst must trigger");
         assert_eq!(
             at,
-            burst_start + 4 * 12,
-            "burst should only complete on its 5th swing"
+            burst_start + 3 * 12,
+            "burst should only complete on its 4th swing"
         );
     }
 
     #[test]
     fn slow_then_hard_wiggle_shortly_after_settle_rearms() {
-        // First shake triggers at t=1048 (5 swings every 12 ms from t=1000).
-        // Use a 600 ms cooldown so a stale trigger timestamp would still
-        // suppress a follow-up burst completing 553 ms after that trigger.
         let sens = Sensitivity::default();
         let mut det = ShakeDetector::with_cooldown(&sens, 600);
-        let first = alternating_x(5, 14.0);
-        assert_eq!(feed(&mut det, &first, 12, 1_000), Some(4));
+        let first = alternating_x(4, 14.0);
+        assert_eq!(feed(&mut det, &first, 12, 1_000), Some(3));
 
-        // Main loop behavior at animation settle (t=1348, 300 ms after the
-        // trigger for a zero-hold animation): slow warm-up, then a hard burst.
         let settle_ms = 1_348;
         let (events, burst_start) =
-            slow_drift_then_burst(100, 200, 12, settle_ms, 5, 14.0, 12, 5);
-        let expected = burst_start + 4 * 12;
-        assert_eq!(expected, 1_601);
+            slow_drift_then_burst(80, 200, 12, settle_ms, 5, 14.0, 12, 4);
+        let expected = burst_start + 3 * 12;
+        assert_eq!(expected, 1_589);
         assert!(
-            expected - 1_048 < 600,
+            expected - 1_036 < 600,
             "follow-up burst must fall inside the original cooldown window"
         );
 
-        // Control: clearing only the buckets (the old post-settle path) leaves
-        // the cooldown armed, so the same slow->hard wiggle is swallowed.
         let mut stale = det.clone();
         stale.reset();
         assert_eq!(feed_timed(&mut stale, &events), None);
 
-        // Full re-arm: the follow-up slow-then-hard wiggle triggers cleanly.
         det.reset_all();
         let at = feed_timed(&mut det, &events).expect("follow-up wiggle after settle must trigger");
         assert_eq!(at, expected);
@@ -852,18 +907,17 @@ mod tests {
                 ..
             } => {
                 assert_eq!(fast_swings, 2);
-                assert_eq!(needed, 5);
+                assert_eq!(needed, 4);
             }
             other => panic!("unexpected {other:?}"),
         }
 
-        // Complete the shake: swings 3, 4, 5.
+        // Complete the shake: swings 3 and 4.
         assert_eq!(det.push_detailed(14.0, 0.0, 1_024).kind(), "not_enough_swings");
-        assert_eq!(det.push_detailed(-14.0, 0.0, 1_036).kind(), "not_enough_swings");
-        assert_eq!(det.push_detailed(14.0, 0.0, 1_048), PushOutcome::Triggered);
+        assert_eq!(det.push_detailed(-14.0, 0.0, 1_036), PushOutcome::Triggered);
 
         // Immediately after: cooldown.
-        match det.push_detailed(14.0, 0.0, 1_060) {
+        match det.push_detailed(14.0, 0.0, 1_048) {
             PushOutcome::Cooldown { remaining_ms } => assert_eq!(remaining_ms, 338),
             other => panic!("unexpected {other:?}"),
         }
@@ -871,7 +925,7 @@ mod tests {
         // Wide scrub: enough fast swings, but the box gate rejects it.
         let mut det = default_detector();
         let mut last = PushOutcome::Idle;
-        for i in 0..5 {
+        for i in 0..4 {
             let dx = if i % 2 == 0 { 1300.0 } else { -1300.0 };
             last = det.push_detailed(dx, 0.0, i as u64 * 16);
         }
@@ -928,5 +982,69 @@ mod tests {
         assert!(!slow.push_reinflate(3.0, 0.0, 200));
         assert!(!slow.push_reinflate(-3.0, 0.0, 212));
         assert!(!slow.push_reinflate(3.0, 0.0, 224));
+
+        // Stopping-hand micro-jitter (fast per-bucket rate, tiny 6-count travel)
+        // must NOT trigger reinflate during Shrink.
+        let mut jitter = default_detector();
+        assert!(!jitter.push_reinflate(6.0, 0.0, 300));
+        assert!(!jitter.push_reinflate(-6.0, 0.0, 310));
+        assert!(!jitter.push_reinflate(6.0, 0.0, 320));
+        assert!(!jitter.push_reinflate(-6.0, 0.0, 330));
+    }
+
+    #[test]
+    fn quick_short_travel_wrist_wiggles_trigger_snappily_including_apex_pause_and_diagonal() {
+        // Quick short-travel 800 DPI wrist flick (~42 counts amplitude, 3.5 Hz -> ~588 counts/s).
+        for (amp, freq, poll) in [(42.0, 3.5, 1), (45.0, 3.5, 8), (50.0, 3.0, 4)] {
+            let at = realistic_wiggle(amp, freq, poll, 1_000);
+            assert!(
+                at.is_some(),
+                "quick short-travel wiggle amp={amp} freq={freq} poll={poll}ms must trigger"
+            );
+            assert!(at.unwrap() <= 700, "should trigger snappily, got {}ms", at.unwrap());
+        }
+
+        // Natural 4-swing wrist flick with 25 ms zero-delta turnaround pauses at each apex.
+        let mut det = default_detector();
+        let mut t = 1_000u64;
+        let mut triggered = false;
+        for swing in 0..4 {
+            let dir = if swing % 2 == 0 { 1.0 } else { -1.0 };
+            for _ in 0..4 {
+                // 40 ms swing of 22 counts (~550 counts/s), followed by a 25 ms apex pause.
+                if det.push(dir * 5.5, dir * 1.5, t) {
+                    triggered = true;
+                }
+                t += 10;
+            }
+            t += 25;
+        }
+        assert!(triggered, "short wrist flick with natural apex pauses must trigger");
+
+        // Vertical-dominant swipe with tiny X tremor must NOT false-trigger.
+        let mut vert = default_detector();
+        let mut t = 5_000u64;
+        for i in 0..20 {
+            let dx = if i % 2 == 0 { 2.5 } else { -2.5 };
+            assert!(!vert.push(dx, 35.0, t));
+            t += 10;
+        }
+    }
+
+    #[test]
+    fn transient_filter_soft_reset_preserves_inflight_shake_without_spam() {
+        let mut det = default_detector();
+        // 4 fast swings complete a shake at t=1036, but cursor grazed a link.
+        assert_ne!(det.push_detailed_peek(14.0, 0.0, 1_000), PushOutcome::Triggered);
+        assert_ne!(det.push_detailed_peek(-14.0, 0.0, 1_012), PushOutcome::Triggered);
+        assert_ne!(det.push_detailed_peek(14.0, 0.0, 1_024), PushOutcome::Triggered);
+        assert_eq!(det.push_detailed_peek(-14.0, 0.0, 1_036), PushOutcome::Triggered);
+
+        // Soft reset keeps trailing swings without arming cooldown.
+        det.soft_reset_transient_filter();
+        // One more swing alone does not spam a second trigger immediately.
+        assert_ne!(det.push_detailed_peek(14.0, 0.0, 1_048), PushOutcome::Triggered);
+        // Second swing back onto an arrow completes immediately (only 2 extra swings, not 4).
+        assert_eq!(det.push_detailed_peek(-14.0, 0.0, 1_060), PushOutcome::Triggered);
     }
 }

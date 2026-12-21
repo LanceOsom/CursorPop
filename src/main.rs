@@ -20,10 +20,12 @@
 
 mod config;
 mod debug;
+mod imaging;
 mod overlay;
 mod raw_input;
 mod shake;
 mod suppress;
+mod timeline;
 mod tray;
 
 use std::io;
@@ -53,6 +55,9 @@ use tray::{Tray, TrayCommand};
 
 /// Extra guard after an animation settles before another pop may start.
 const RETRIGGER_GUARD_MS: u64 = 200;
+/// Cap messages drained per animation frame so high-polling (1000 Hz) raw input
+/// streams can never starve `Animator::step()` during `Grow`, `Hold`, or `Shrink`.
+const MAX_MSGS_PER_FRAME: usize = 64;
 /// Debug trace: minimum interval between detector-reject log lines.
 const SHAKE_REJECT_LOG_INTERVAL_MS: u64 = 250;
 /// Debug trace: how often suppression state is sampled while moving.
@@ -246,12 +251,17 @@ fn run() {
             // is animating: poll every queued message without blocking, then
             // render one frame and wait for the next frame slot below.
             let was_idle = animator.is_none();
+            let mut drained_this_frame: usize = 0;
             loop {
                 let r = if animator.is_some() {
+                    if drained_this_frame >= MAX_MSGS_PER_FRAME {
+                        break; // yield to render the next animation frame
+                    }
                     let pr = PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE);
                     if pr == 0 {
                         break; // message queue drained while animating
                     }
+                    drained_this_frame += 1;
                     pr
                 } else {
                     let gr = GetMessageW(&mut msg, null_mut(), 0, 0);
@@ -345,7 +355,7 @@ fn run() {
                                     return;
                                 }
                                 let outcome =
-                                    detector.push_detailed(d.dx as f32, d.dy as f32, d.t_ms);
+                                    detector.push_detailed_peek(d.dx as f32, d.dy as f32, d.t_ms);
                                 if outcome != PushOutcome::Triggered {
                                     if debug::enabled() {
                                         let tag = outcome.kind();
@@ -523,20 +533,19 @@ fn run() {
     drop(sink);
 }
 
-fn pop_config(cfg: &Config) -> overlay::PopConfig {
-    overlay::PopConfig {
+fn pop_config(cfg: &Config) -> timeline::PopConfig {
+    timeline::PopConfig {
         max_scale: cfg.max_scale,
         grow_ms: cfg.grow_ms as f32,
         hold_ms: cfg.hold_ms as f32,
         shrink_ms: cfg.shrink_ms as f32,
         drop_shadow: cfg.drop_shadow,
-        hold_refresh_velocity: (cfg.sensitivity.min_velocity * 0.65).max(250.0),
+        hold_refresh_velocity: cfg.sensitivity.min_velocity.max(450.0),
     }
 }
 
 /// Consolidated shake-trigger gatekeeper: retrigger guard, strict
 /// `arrow_only_pop` pre-check, cached suppression check, and atomic pop start.
-/// Every skip/failure path fully re-arms the detector via `reset_all()`.
 fn handle_shake_trigger(
     cfg: &Config,
     now: u64,
@@ -556,10 +565,12 @@ fn handle_shake_trigger(
 
     // Fast pre-check before running OS suppression probes: reject non-arrow
     // cursors immediately without touching Toolhelp or creating an overlay.
+    // Soft-reset keeps trailing swings so grazing a link mid-shake doesn't
+    // erase the whole gesture while remaining log-spam-free.
     let obs = overlay::observe_active_cursor();
     if !overlay::should_pop_cursor(cfg.arrow_only_pop, obs.kind) {
         overlay::log_rejected_cursor("trigger", &obs);
-        detector.reset_all();
+        detector.soft_reset_transient_filter();
         return;
     }
 
@@ -573,6 +584,7 @@ fn handle_shake_trigger(
 
     match overlay::Animator::start(pop_config(cfg), cfg.arrow_only_pop, now) {
         Ok(a) => {
+            detector.commit_trigger(now);
             *animator = Some(a);
             dlog!(
                 "anim: overlay started at t={now} (max_scale={}, grow={}ms hold={}ms shrink={}ms shadow={}) - Instant timing, DwmFlush/Instant pacing",
@@ -584,12 +596,9 @@ fn handle_shake_trigger(
             );
         }
         Err(overlay::StartError::Filtered) => {
-            // Cursor transitioned to non-arrow between pre-check and start.
-            // Already logged; do not arm the post-animation guard.
-            detector.reset_all();
+            detector.soft_reset_transient_filter();
         }
         Err(overlay::StartError::CaptureFailed) => {
-            // Cursor bitmap could not be captured; no hardcoded arrow fallback.
             dlog!("anim: live cursor capture failed/empty - skipping pop");
             detector.reset_all();
         }
