@@ -53,7 +53,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use config::Config;
-use shake::{PushOutcome, ShakeDetector};
+use shake::ShakeDetector;
 use tray::{Tray, TrayCommand};
 
 /// Extra guard after an animation settles before another pop may start.
@@ -327,7 +327,9 @@ fn run() {
                             raw_input::drain_into(|d| {
                                 a.notify_motion(d.dx as f32, d.dy as f32, d.t_ms);
                                 if a.can_reinflate() {
-                                    if detector.push_reinflate(d.dx as f32, d.dy as f32, d.t_ms) {
+                                    if let Some(trig) =
+                                        detector.push_reinflate(d.dx as f32, d.dy as f32, d.t_ms)
+                                    {
                                         let obs = overlay::observe_active_cursor_for(
                                             a.is_hiding_system_cursor(),
                                         );
@@ -360,8 +362,11 @@ fn run() {
                                             detector.reset_all();
                                             return;
                                         }
-                                        if a.reinflate() {
-                                            dlog!("anim: mid-shrink reinflate triggered");
+                                        if a.reinflate_with_velocity(trig.velocity) {
+                                            dlog!(
+                                                "anim: mid-shrink reinflate triggered (vel={:.0})",
+                                                trig.velocity
+                                            );
                                         }
                                         detector.reset_all();
                                     }
@@ -376,7 +381,7 @@ fn run() {
                                 }
                                 let outcome =
                                     detector.push_detailed_peek(d.dx as f32, d.dy as f32, d.t_ms);
-                                if outcome != PushOutcome::Triggered {
+                                let Some(trigger) = outcome.trigger() else {
                                     if debug::enabled() {
                                         let tag = outcome.kind();
                                         if last_shake_tag != Some(tag)
@@ -393,17 +398,19 @@ fn run() {
                                         }
                                     }
                                     return;
-                                }
+                                };
                                 last_shake_tag = None;
                                 dlog!(
-                                    "shake: TRIGGER on dx={} dy={} t_ms={} (event age vs now: {} ms)",
+                                    "shake: TRIGGER on dx={} dy={} vel={:.0} t_ms={} (event age vs now: {} ms)",
                                     d.dx,
                                     d.dy,
+                                    trigger.velocity,
                                     d.t_ms,
                                     now.saturating_sub(d.t_ms)
                                 );
                                 handle_shake_trigger(
                                     &cfg,
+                                    trigger,
                                     now,
                                     &mut suppressor,
                                     &mut detector,
@@ -458,6 +465,7 @@ fn run() {
                                     false,
                                     cfg.hide_cursor_during_pop,
                                     Rc::clone(&mag_session),
+                                    timeline::DEFAULT_MAX_VELOCITY_FOR_FULL_SCALE,
                                     now,
                                 ) {
                                     Ok(a) => {
@@ -610,6 +618,9 @@ fn run() {
 fn pop_config(cfg: &Config) -> timeline::PopConfig {
     timeline::PopConfig {
         max_scale: cfg.max_scale,
+        min_pop_scale: timeline::DEFAULT_MIN_POP_SCALE,
+        min_velocity: cfg.sensitivity.min_velocity,
+        max_velocity_for_full_scale: timeline::DEFAULT_MAX_VELOCITY_FOR_FULL_SCALE,
         grow_ms: cfg.grow_ms as f32,
         hold_ms: cfg.hold_ms as f32,
         shrink_ms: cfg.shrink_ms as f32,
@@ -622,6 +633,7 @@ fn pop_config(cfg: &Config) -> timeline::PopConfig {
 /// `arrow_only_pop` pre-check, cached suppression check, and atomic pop start.
 fn handle_shake_trigger(
     cfg: &Config,
+    trigger: shake::ShakeTrigger,
     now: u64,
     suppressor: &mut suppress::Suppressor,
     detector: &mut ShakeDetector,
@@ -665,13 +677,15 @@ fn handle_shake_trigger(
         cfg.arrow_only_pop,
         cfg.hide_cursor_during_pop,
         Rc::clone(mag_session),
+        trigger.velocity,
         now,
     ) {
         Ok(a) => {
             detector.commit_trigger(now);
             *animator = Some(a);
             dlog!(
-                "anim: overlay started at t={now} (max_scale={}, grow={}ms hold={}ms shrink={}ms shadow={}) - Instant timing, DwmFlush/Instant pacing",
+                "anim: overlay started at t={now} (vel={:.0} max_scale={}, grow={}ms hold={}ms shrink={}ms shadow={}) - Instant timing, DwmFlush/Instant pacing",
+                trigger.velocity,
                 cfg.max_scale,
                 cfg.grow_ms,
                 cfg.hold_ms,

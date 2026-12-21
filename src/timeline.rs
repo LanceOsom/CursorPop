@@ -23,6 +23,10 @@ pub const DEFAULT_GROW_MS: f32 = 150.0;
 pub const DEFAULT_HOLD_MS: f32 = 550.0;
 /// Default normalized critically damped shrink duration (ms).
 pub const DEFAULT_SHRINK_MS: f32 = 240.0;
+/// Default minimum pop scale for gentle shakes near `min_velocity`.
+pub const DEFAULT_MIN_POP_SCALE: f32 = 1.8;
+/// Default shake velocity (counts/sec) that reaches full `max_scale`.
+pub const DEFAULT_MAX_VELOCITY_FOR_FULL_SCALE: f32 = 2800.0;
 
 /// Decay rate of the critically damped (`ζ = 1.0`) shrink spring over `[0, 1]`.
 const SHRINK_SPRING_OMEGA: f32 = 7.0;
@@ -77,9 +81,61 @@ pub fn shrink_remaining_fraction(t: f32) -> f32 {
     ((f(t) - f1) / denom).clamp(0.0, 1.0)
 }
 
+/// Pure, deterministic speed-to-scale curve with smooth quadratic ease-out
+/// (`1 - (1 - t)^2`): gentle shakes near `min_velocity` land at
+/// `min_pop_scale`, moderate shakes feel distinct, and frantic shakes at or
+/// above `max_velocity_for_full_scale` clamp cleanly at `max_scale`.
+#[inline]
+pub fn velocity_to_target_scale(
+    velocity: f32,
+    min_velocity: f32,
+    max_velocity_for_full_scale: f32,
+    min_pop_scale: f32,
+    max_scale: f32,
+) -> f32 {
+    let max_s = if max_scale.is_finite() {
+        max_scale.clamp(1.0, 8.0)
+    } else {
+        3.5
+    };
+    let min_s = if min_pop_scale.is_finite() {
+        min_pop_scale.clamp(1.0, max_s)
+    } else {
+        DEFAULT_MIN_POP_SCALE.min(max_s)
+    };
+    if !velocity.is_finite() {
+        return min_s;
+    }
+    let min_v = if min_velocity.is_finite() {
+        min_velocity.max(0.0)
+    } else {
+        450.0
+    };
+    let max_v = if max_velocity_for_full_scale.is_finite() {
+        max_velocity_for_full_scale.max(min_v)
+    } else {
+        DEFAULT_MAX_VELOCITY_FOR_FULL_SCALE.max(min_v)
+    };
+    let denom = max_v - min_v;
+    let t = if denom <= 1e-3 {
+        if velocity >= max_v {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        ((velocity - min_v) / denom).clamp(0.0, 1.0)
+    };
+    let eased = 1.0 - (1.0 - t) * (1.0 - t);
+    (min_s + (max_s - min_s) * eased).clamp(min_s, max_s)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PopConfig {
     pub max_scale: f32,
+    pub min_pop_scale: f32,
+    pub min_velocity: f32,
+    pub max_velocity_for_full_scale: f32,
     pub grow_ms: f32,
     pub hold_ms: f32,
     pub shrink_ms: f32,
@@ -92,6 +148,9 @@ impl Default for PopConfig {
     fn default() -> Self {
         Self {
             max_scale: 3.5,
+            min_pop_scale: DEFAULT_MIN_POP_SCALE,
+            min_velocity: 450.0,
+            max_velocity_for_full_scale: DEFAULT_MAX_VELOCITY_FOR_FULL_SCALE,
             grow_ms: DEFAULT_GROW_MS,
             hold_ms: DEFAULT_HOLD_MS,
             shrink_ms: DEFAULT_SHRINK_MS,
@@ -99,6 +158,22 @@ impl Default for PopConfig {
             hold_refresh_velocity: 450.0,
         }
     }
+}
+
+/// Result of feeding raw motion deltas during an active `Grow` or `Hold`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotionUpdate {
+    pub hold_refreshed: bool,
+    pub ratcheted: bool,
+    pub velocity: f32,
+    pub target_scale: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RatchetGlide {
+    start_scale: f32,
+    duration_ms: f32,
+    elapsed_ms: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +196,7 @@ pub enum PopPhase {
         total_elapsed_ms: f32,
     },
     Shrink {
+        start_scale: f32,
         elapsed_ms: f32,
     },
     Done,
@@ -130,6 +206,11 @@ pub enum PopPhase {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PopTimeline {
     max_scale: f32,
+    min_pop_scale: f32,
+    min_velocity: f32,
+    max_velocity_for_full_scale: f32,
+    target_scale: f32,
+    hold_ratchet: Option<RatchetGlide>,
     grow_ms: f32,
     hold_ms: f32,
     max_hold_total_ms: f32,
@@ -147,35 +228,51 @@ pub struct PopTimeline {
 }
 
 impl PopTimeline {
-    pub fn new(
-        max_scale: f32,
-        grow_ms: f32,
-        hold_ms: f32,
-        shrink_ms: f32,
-        hold_refresh_velocity: f32,
-    ) -> Self {
-        let max_scale = if max_scale.is_finite() {
-            max_scale.clamp(1.0, 8.0)
+    pub fn from_config(pop: &PopConfig, initial_velocity: f32) -> Self {
+        let max_scale = if pop.max_scale.is_finite() {
+            pop.max_scale.clamp(1.0, 8.0)
         } else {
             3.5
         };
-        let grow_ms = if grow_ms.is_finite() {
-            grow_ms.clamp(1.0, 5000.0)
+        let min_pop_scale = if pop.min_pop_scale.is_finite() {
+            pop.min_pop_scale.clamp(1.0, max_scale)
+        } else {
+            DEFAULT_MIN_POP_SCALE.min(max_scale)
+        };
+        let min_velocity = if pop.min_velocity.is_finite() {
+            pop.min_velocity.max(50.0)
+        } else {
+            450.0
+        };
+        let max_velocity_for_full_scale = if pop.max_velocity_for_full_scale.is_finite() {
+            pop.max_velocity_for_full_scale.max(min_velocity)
+        } else {
+            DEFAULT_MAX_VELOCITY_FOR_FULL_SCALE.max(min_velocity)
+        };
+        let target_scale = velocity_to_target_scale(
+            initial_velocity,
+            min_velocity,
+            max_velocity_for_full_scale,
+            min_pop_scale,
+            max_scale,
+        );
+        let grow_ms = if pop.grow_ms.is_finite() {
+            pop.grow_ms.clamp(1.0, 5000.0)
         } else {
             DEFAULT_GROW_MS
         };
-        let hold_ms = if hold_ms.is_finite() {
-            hold_ms.clamp(0.0, 5000.0)
+        let hold_ms = if pop.hold_ms.is_finite() {
+            pop.hold_ms.clamp(0.0, 5000.0)
         } else {
             DEFAULT_HOLD_MS
         };
-        let shrink_ms = if shrink_ms.is_finite() {
-            shrink_ms.clamp(1.0, 5000.0)
+        let shrink_ms = if pop.shrink_ms.is_finite() {
+            pop.shrink_ms.clamp(1.0, 5000.0)
         } else {
             DEFAULT_SHRINK_MS
         };
-        let hold_refresh_velocity = if hold_refresh_velocity.is_finite() {
-            hold_refresh_velocity.max(50.0)
+        let hold_refresh_velocity = if pop.hold_refresh_velocity.is_finite() {
+            pop.hold_refresh_velocity.max(50.0)
         } else {
             450.0
         };
@@ -192,6 +289,11 @@ impl PopTimeline {
             .min(5000.0);
         Self {
             max_scale,
+            min_pop_scale,
+            min_velocity,
+            max_velocity_for_full_scale,
+            target_scale,
+            hold_ratchet: None,
             grow_ms,
             hold_ms,
             max_hold_total_ms,
@@ -211,6 +313,31 @@ impl PopTimeline {
             energy_last_dir: 0,
             energy_reversals: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub fn new(
+        max_scale: f32,
+        grow_ms: f32,
+        hold_ms: f32,
+        shrink_ms: f32,
+        hold_refresh_velocity: f32,
+    ) -> Self {
+        Self::from_config(
+            &PopConfig {
+                max_scale,
+                grow_ms,
+                hold_ms,
+                shrink_ms,
+                hold_refresh_velocity,
+                ..PopConfig::default()
+            },
+            DEFAULT_MAX_VELOCITY_FOR_FULL_SCALE,
+        )
+    }
+
+    pub fn target_scale(&self) -> f32 {
+        self.target_scale
     }
 
     pub fn is_shrinking(&self) -> bool {
@@ -242,7 +369,11 @@ impl PopTimeline {
     /// below the peak plateau, and neither the reinflate count nor the total
     /// pop-duration cap has been reached.
     pub fn can_reinflate(&self) -> bool {
-        let PopPhase::Shrink { elapsed_ms } = self.phase else {
+        let PopPhase::Shrink {
+            start_scale,
+            elapsed_ms,
+        } = self.phase
+        else {
             return false;
         };
         if self.reinflate_count >= MAX_REINFLATES_PER_POP
@@ -253,8 +384,8 @@ impl PopTimeline {
         if elapsed_ms < self.shrink_ms * MIN_REINFLATE_SHRINK_FRAC {
             return false;
         }
-        let span = (self.max_scale - 1.0).max(1e-4);
-        let scale_frac = ((self.current_scale.clamp(1.0, self.max_scale) - 1.0) / span).clamp(0.0, 1.0);
+        let span = (start_scale - 1.0).max(1e-4);
+        let scale_frac = ((self.current_scale.clamp(1.0, start_scale) - 1.0) / span).clamp(0.0, 1.0);
         scale_frac <= MAX_REINFLATE_SCALE_FRAC
     }
 
@@ -262,6 +393,7 @@ impl PopTimeline {
     /// timing stalls during `Shrink`.
     pub fn force_done(&mut self) {
         self.current_scale = 1.0;
+        self.hold_ratchet = None;
         self.phase = PopPhase::Done;
         self.reset_hold_energy();
     }
@@ -311,7 +443,7 @@ impl PopTimeline {
                     if next < duration_ms {
                         let t = (next / duration_ms).clamp(0.0, 1.0);
                         self.current_scale =
-                            start_scale + (self.max_scale - start_scale) * ease_out_cubic(t);
+                            start_scale + (self.target_scale - start_scale) * ease_out_cubic(t);
                         self.phase = PopPhase::Grow {
                             start_scale,
                             duration_ms,
@@ -320,7 +452,8 @@ impl PopTimeline {
                         return Some(self.current_scale);
                     }
                     remain = next - duration_ms;
-                    self.current_scale = self.max_scale;
+                    self.current_scale = self.target_scale;
+                    self.hold_ratchet = None;
                     self.reset_hold_energy();
                     if self.hold_ms > 0.0 {
                         self.phase = PopPhase::Hold {
@@ -331,7 +464,10 @@ impl PopTimeline {
                             return Some(self.current_scale);
                         }
                     } else {
-                        self.phase = PopPhase::Shrink { elapsed_ms: 0.0 };
+                        self.phase = PopPhase::Shrink {
+                            start_scale: self.current_scale.clamp(1.0, self.max_scale),
+                            elapsed_ms: 0.0,
+                        };
                     }
                 }
                 PopPhase::Hold {
@@ -345,18 +481,50 @@ impl PopTimeline {
                     };
                     let effective_rem = remaining_ms.min(cap_left);
                     if remain < effective_rem {
-                        self.current_scale = self.max_scale;
+                        let cur_target = self.target_scale;
+                        if let Some(mut g) = self.hold_ratchet {
+                            g.elapsed_ms += remain;
+                            if g.elapsed_ms < g.duration_ms {
+                                let t = (g.elapsed_ms / g.duration_ms).clamp(0.0, 1.0);
+                                self.current_scale = g.start_scale
+                                    + (cur_target - g.start_scale) * ease_out_cubic(t);
+                                self.hold_ratchet = Some(g);
+                            } else {
+                                self.current_scale = cur_target;
+                                self.hold_ratchet = None;
+                            }
+                        } else {
+                            self.current_scale = cur_target;
+                        }
                         self.phase = PopPhase::Hold {
                             remaining_ms: effective_rem - remain,
                             total_elapsed_ms: total_elapsed_ms + remain,
                         };
                         return Some(self.current_scale);
                     }
+                    if let Some(mut g) = self.hold_ratchet.take() {
+                        g.elapsed_ms += effective_rem;
+                        if g.elapsed_ms < g.duration_ms {
+                            let t = (g.elapsed_ms / g.duration_ms).clamp(0.0, 1.0);
+                            self.current_scale = g.start_scale
+                                + (self.target_scale - g.start_scale) * ease_out_cubic(t);
+                        } else {
+                            self.current_scale = self.target_scale;
+                        }
+                    } else {
+                        self.current_scale = self.target_scale;
+                    }
                     remain -= effective_rem;
                     self.reset_hold_energy();
-                    self.phase = PopPhase::Shrink { elapsed_ms: 0.0 };
+                    self.phase = PopPhase::Shrink {
+                        start_scale: self.current_scale.clamp(1.0, self.max_scale),
+                        elapsed_ms: 0.0,
+                    };
                 }
-                PopPhase::Shrink { elapsed_ms } => {
+                PopPhase::Shrink {
+                    start_scale,
+                    elapsed_ms,
+                } => {
                     let next = elapsed_ms + remain;
                     if !next.is_finite() || next >= self.shrink_ms {
                         self.current_scale = 1.0;
@@ -370,8 +538,11 @@ impl PopTimeline {
                         return None;
                     }
                     self.current_scale =
-                        1.0 + (self.max_scale - 1.0) * shrink_remaining_fraction(t);
-                    self.phase = PopPhase::Shrink { elapsed_ms: next };
+                        1.0 + (start_scale - 1.0) * shrink_remaining_fraction(t);
+                    self.phase = PopPhase::Shrink {
+                        start_scale,
+                        elapsed_ms: next,
+                    };
                     return Some(self.current_scale);
                 }
                 PopPhase::Done => return None,
@@ -406,23 +577,63 @@ impl PopTimeline {
         false
     }
 
-    /// Accumulate raw mouse deltas during `Hold` and refresh the hold countdown
-    /// only when continued **oscillating** shake motion (at least one X-axis
-    /// direction reversal over a real window) exceeds `hold_refresh_velocity`.
-    ///
-    /// Normal linear pointer aiming toward a UI target will NOT keep `Hold`
-    /// alive, and `Shrink` is never extended or modified by raw motion.
-    /// Returns `true` iff `Hold` was actually refreshed.
-    pub fn notify_raw_delta(&mut self, dx: f32, dy: f32, t_ms: u64) -> bool {
-        if !matches!(self.phase, PopPhase::Hold { .. }) {
+    fn ratchet_target_to(&mut self, new_target: f32) -> bool {
+        if self.pop_elapsed_ms >= self.max_pop_total_ms
+            || !new_target.is_finite()
+            || new_target <= self.target_scale + 1e-3
+        {
             return false;
         }
-        if !dx.is_finite() || !dy.is_finite() {
+        let clamped = new_target.min(self.max_scale);
+        if clamped <= self.target_scale + 1e-3 {
             return false;
+        }
+        self.target_scale = clamped;
+        let span = (self.max_scale - 1.0).max(1e-4);
+        let frac = ((clamped - self.current_scale).max(0.0) / span).clamp(0.15, 1.0);
+        let duration_ms = (self.grow_ms * frac).clamp(40.0, self.grow_ms);
+        match self.phase {
+            PopPhase::Grow { .. } => {
+                self.phase = PopPhase::Grow {
+                    start_scale: self.current_scale,
+                    duration_ms,
+                    elapsed_ms: 0.0,
+                };
+            }
+            PopPhase::Hold { .. } => {
+                self.hold_ratchet = Some(RatchetGlide {
+                    start_scale: self.current_scale,
+                    duration_ms,
+                    elapsed_ms: 0.0,
+                });
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Accumulate raw mouse deltas during `Grow` or `Hold`:
+    /// * preserves the anti-aiming gate (`>= 2` reversals, `>= 24` counts,
+    ///   `>= 1.25x` velocity inside a real window),
+    /// * ratchets `target_scale` upward smoothly if the burst is faster than
+    ///   the current target (never shrinking, never exceeding `max_scale`), and
+    /// * refreshes `Hold` within `max_hold_total_ms` without extending `Shrink`.
+    pub fn notify_raw_delta_detailed(&mut self, dx: f32, dy: f32, t_ms: u64) -> MotionUpdate {
+        let mut out = MotionUpdate {
+            hold_refreshed: false,
+            ratcheted: false,
+            velocity: 0.0,
+            target_scale: self.target_scale,
+        };
+        if !matches!(self.phase, PopPhase::Grow { .. } | PopPhase::Hold { .. }) {
+            return out;
+        }
+        if !dx.is_finite() || !dy.is_finite() {
+            return out;
         }
         let ax = dx.abs();
         if ax < HOLD_MIN_STEP_COUNTS {
-            return false;
+            return out;
         }
         let step = dx.hypot(dy.abs().min(ax));
         let start = match self.energy_window_start_ms {
@@ -444,37 +655,62 @@ impl PopTimeline {
 
         let win_ms = t_ms.saturating_sub(start);
         if win_ms >= HOLD_ENERGY_WINDOW_MS {
-            let mut refreshed = false;
             if self.energy_reversals >= HOLD_MIN_REVERSALS
                 && self.energy_dist >= HOLD_MIN_WINDOW_DIST
             {
                 let speed = self.energy_dist * 1000.0 / win_ms as f32;
                 if speed >= self.hold_refresh_velocity * HOLD_REFRESH_VEL_MULT {
-                    refreshed = self.notify_motion_speed(speed);
+                    out.velocity = speed;
+                    let candidate = velocity_to_target_scale(
+                        speed,
+                        self.min_velocity,
+                        self.max_velocity_for_full_scale,
+                        self.min_pop_scale,
+                        self.max_scale,
+                    );
+                    out.ratcheted = self.ratchet_target_to(candidate);
+                    out.target_scale = self.target_scale;
+                    if matches!(self.phase, PopPhase::Hold { .. }) {
+                        out.hold_refreshed = self.notify_motion_speed(speed);
+                    }
                 }
             }
             self.energy_window_start_ms = Some(t_ms);
             self.energy_dist = 0.0;
             self.energy_reversals = 0;
-            return refreshed;
         }
-        false
+        out
     }
 
-    /// Smoothly re-inflate back toward `max_scale` from the current scale if
-    /// shrinking (or refresh `Hold` within its cap). Never snaps to `1.0x`,
-    /// never jumps directly from `Shrink` back into `Hold`, and enforces
-    /// visible shrink progress plus per-pop/wall-clock caps.
-    pub fn reinflate(&mut self) -> bool {
+    #[cfg(test)]
+    pub fn notify_raw_delta(&mut self, dx: f32, dy: f32, t_ms: u64) -> bool {
+        self.notify_raw_delta_detailed(dx, dy, t_ms).hold_refreshed
+    }
+
+    /// Smoothly re-inflate from the current scale toward
+    /// `max(target_scale, velocity_to_target_scale(velocity))` if shrinking
+    /// (or refresh `Hold` within its cap). Never snaps to `1.0x`, never jumps
+    /// directly from `Shrink` back into `Hold`, and enforces visible shrink
+    /// progress plus per-pop/wall-clock caps.
+    pub fn reinflate_with_velocity(&mut self, velocity: f32) -> bool {
+        let candidate = velocity_to_target_scale(
+            velocity,
+            self.min_velocity,
+            self.max_velocity_for_full_scale,
+            self.min_pop_scale,
+            self.max_scale,
+        );
         match self.phase {
             PopPhase::Shrink { .. } => {
                 if !self.can_reinflate() {
                     return false;
                 }
-                let s = self.current_scale.clamp(1.0, self.max_scale);
-                let span = (self.max_scale - 1.0).max(1e-4);
+                self.target_scale = self.target_scale.max(candidate).min(self.max_scale);
+                let s = self.current_scale.clamp(1.0, self.target_scale);
+                let span = (self.target_scale - 1.0).max(1e-4);
                 let frac = ((s - 1.0) / span).clamp(0.0, 1.0);
                 self.reinflate_count = self.reinflate_count.saturating_add(1);
+                self.hold_ratchet = None;
                 self.reset_hold_energy();
                 self.phase = PopPhase::Grow {
                     start_scale: s,
@@ -494,6 +730,7 @@ impl PopTimeline {
                 if cap_left <= 0.0 {
                     return false;
                 }
+                let _ = self.ratchet_target_to(candidate);
                 self.phase = PopPhase::Hold {
                     remaining_ms: remaining_ms.max(self.hold_ms).min(cap_left),
                     total_elapsed_ms,
@@ -502,6 +739,11 @@ impl PopTimeline {
             }
             _ => false,
         }
+    }
+
+    #[cfg(test)]
+    pub fn reinflate(&mut self) -> bool {
+        self.reinflate_with_velocity(self.max_velocity_for_full_scale)
     }
 }
 
@@ -882,6 +1124,109 @@ mod tests {
             total += 10.0;
             assert!(total < 1200.0, "stalled after reinflate stop at {total} ms");
         }
+        assert!(tl.is_done());
+        assert_eq!(tl.current_scale(), 1.0);
+    }
+
+    #[test]
+    fn velocity_to_target_scale_maps_low_mid_high_and_clamps_cleanly() {
+        let low = velocity_to_target_scale(450.0, 450.0, 2800.0, 1.8, 3.5);
+        assert!((low - 1.8).abs() < 1e-4, "low={low}");
+
+        let below = velocity_to_target_scale(100.0, 450.0, 2800.0, 1.8, 3.5);
+        assert!((below - 1.8).abs() < 1e-4, "below={below}");
+
+        let mid_v = (450.0 + 2800.0) * 0.5;
+        let mid = velocity_to_target_scale(mid_v, 450.0, 2800.0, 1.8, 3.5);
+        // Quadratic ease-out at t=0.5 is 0.75 -> 1.8 + 1.7 * 0.75 = 3.075
+        assert!(mid > 1.8 && mid < 3.5, "mid={mid}");
+        assert!((mid - 3.075).abs() < 1e-3, "mid={mid}");
+
+        let quarter_v = 450.0 + (2800.0 - 450.0) * 0.25;
+        let quarter = velocity_to_target_scale(quarter_v, 450.0, 2800.0, 1.8, 3.5);
+        assert!(quarter > low && quarter < mid, "q={quarter}");
+
+        let high = velocity_to_target_scale(2800.0, 450.0, 2800.0, 1.8, 3.5);
+        assert!((high - 3.5).abs() < 1e-4, "high={high}");
+
+        let over = velocity_to_target_scale(9000.0, 450.0, 2800.0, 1.8, 3.5);
+        assert!((over - 3.5).abs() < 1e-4, "over={over}");
+
+        // Clamps min_pop_scale <= max_scale when user lowers max_scale below 1.8.
+        let small_max = velocity_to_target_scale(450.0, 450.0, 2800.0, 1.8, 1.5);
+        assert!((small_max - 1.5).abs() < 1e-4, "small_max={small_max}");
+    }
+
+    #[test]
+    fn mid_pop_faster_shake_ratchets_target_upward_without_breaking_hold_cap() {
+        let cfg = PopConfig::default();
+        let mut tl = PopTimeline::from_config(&cfg, 450.0);
+        assert!((tl.target_scale() - 1.8).abs() < 1e-4);
+
+        // Slow aiming reversal must NOT ratchet target_scale.
+        assert!(!tl.notify_raw_delta_detailed(10.0, 0.0, 1_000).ratcheted);
+        assert!(!tl.notify_raw_delta_detailed(-10.0, 0.0, 1_020).ratcheted);
+        assert!((tl.target_scale() - 1.8).abs() < 1e-4);
+
+        // Enter Hold at gentle 1.8x.
+        assert!((tl.advance(150.0).unwrap() - 1.8).abs() < 1e-4);
+        assert!(matches!(tl.phase(), PopPhase::Hold { .. }));
+
+        // Fast 2-reversal oscillating burst ratchets upward smoothly to 3.5x.
+        let mut ratcheted = false;
+        for (i, &dx) in [35.0f32, -35.0, 35.0, -35.0].iter().enumerate() {
+            let upd = tl.notify_raw_delta_detailed(dx, 0.0, 2_000 + i as u64 * 12);
+            ratcheted |= upd.ratcheted;
+        }
+        assert!(ratcheted, "fast mid-pop shake must ratchet target_scale");
+        assert!((tl.target_scale() - 3.5).abs() < 1e-4);
+
+        // Glide smoothly up without snapping.
+        let first_glide = tl.advance(10.0).unwrap();
+        assert!(
+            first_glide > 1.8 && first_glide < 3.5,
+            "expected smooth upward glide, got {first_glide}"
+        );
+        let after_glide = tl.advance(200.0).unwrap();
+        assert!((after_glide - 3.5).abs() < 1e-4);
+
+        // Continuous frantic shaking still respects max_hold_total_ms (1100 ms).
+        for i in 0..200 {
+            let t = 3_000 + i * 10;
+            let dx = if (i / 2) % 2 == 0 { 40.0 } else { -40.0 };
+            tl.notify_raw_delta_detailed(dx, 0.0, t);
+            if tl.advance(10.0).is_none() {
+                break;
+            }
+        }
+        assert!(tl.is_done(), "ratcheted Hold must still settle under max_hold_total_ms");
+    }
+
+    #[test]
+    fn shrink_from_partial_dynamic_scale_decays_smoothly_to_one_without_jumping() {
+        let cfg = PopConfig::default();
+        let partial_vel = 620.0;
+        let expected_target = velocity_to_target_scale(partial_vel, 450.0, 2800.0, 1.8, 3.5);
+        assert!(expected_target > 1.9 && expected_target < 2.3, "target={expected_target}");
+
+        let mut tl = PopTimeline::from_config(&cfg, partial_vel);
+        assert!((tl.advance(150.0).unwrap() - expected_target).abs() < 1e-4);
+        assert!((tl.advance(550.0).unwrap() - expected_target).abs() < 1e-4);
+
+        let mut prev = expected_target;
+        let mut elapsed = 0.0f32;
+        while elapsed < DEFAULT_SHRINK_MS - 10.0 {
+            let s = tl.advance(10.0).unwrap();
+            assert!(tl.is_shrinking());
+            assert!(
+                s <= prev + 1e-5,
+                "shrink jumped upward from {prev} to {s} at elapsed={elapsed}"
+            );
+            assert!(s >= 1.0 - 1e-5);
+            prev = s;
+            elapsed += 10.0;
+        }
+        assert!(tl.advance(20.0).is_none());
         assert!(tl.is_done());
         assert_eq!(tl.current_scale(), 1.0);
     }

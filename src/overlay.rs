@@ -1455,17 +1455,19 @@ impl Animator {
         arrow_only_pop: bool,
         hide_cursor_during_pop: bool,
         mag_session: Rc<RefCell<crate::mag::MagCursorSession>>,
+        initial_velocity: f32,
         now_ms: u64,
     ) -> Result<Self, StartError> {
         dlog!(
-            "overlay: Animator::start max_scale={} grow={}ms hold={}ms shrink={}ms shadow={} arrow_only={} hide_cursor={} now_ms={now_ms}",
+            "overlay: Animator::start max_scale={} grow={}ms hold={}ms shrink={}ms shadow={} arrow_only={} hide_cursor={} vel={:.0} now_ms={now_ms}",
             pop.max_scale,
             pop.grow_ms,
             pop.hold_ms,
             pop.shrink_ms,
             pop.drop_shadow,
             arrow_only_pop,
-            hide_cursor_during_pop
+            hide_cursor_during_pop,
+            initial_velocity
         );
         // Strictly check CURSOR_SHOWING != 0 BEFORE hiding the system cursor.
         let obs = observe_active_cursor();
@@ -1520,12 +1522,13 @@ impl Animator {
             shadow_scratch.ensure_len((cap_w as usize) * (cap_h as usize));
         }
 
-        let timeline = PopTimeline::new(
-            max_scale,
-            pop.grow_ms,
-            pop.hold_ms,
-            pop.shrink_ms,
-            pop.hold_refresh_velocity,
+        let timeline = PopTimeline::from_config(&pop, initial_velocity);
+        dlog!(
+            "overlay: trigger vel={:.0} -> target_scale={:.3}x (min={:.2}x max={:.2}x)",
+            initial_velocity,
+            timeline.target_scale(),
+            pop.min_pop_scale,
+            max_scale
         );
         let now = Instant::now();
         dlog!(
@@ -1589,11 +1592,23 @@ impl Animator {
     }
 
     pub fn notify_motion(&mut self, dx: f32, dy: f32, t_ms: u64) {
-        if self.timeline.notify_raw_delta(dx, dy, t_ms) {
+        let upd = self.timeline.notify_raw_delta_detailed(dx, dy, t_ms);
+        if upd.ratcheted {
             dlog!(
-                "phase: Hold refresh elapsed_ms={:.1} scale={:.3}x",
+                "phase: ratchet vel={:.0} -> target_scale={:.3}x elapsed_ms={:.1} scale={:.3}x",
+                upd.velocity,
+                upd.target_scale,
                 self.timeline.pop_elapsed_ms(),
                 self.timeline.current_scale()
+            );
+        }
+        if upd.hold_refreshed {
+            dlog!(
+                "phase: Hold refresh vel={:.0} elapsed_ms={:.1} scale={:.3}x target={:.3}x",
+                upd.velocity,
+                self.timeline.pop_elapsed_ms(),
+                self.timeline.current_scale(),
+                upd.target_scale
             );
         }
     }
@@ -1606,12 +1621,14 @@ impl Animator {
         self.timeline.can_reinflate()
     }
 
-    pub fn reinflate(&mut self) -> bool {
-        let ok = self.timeline.reinflate();
+    pub fn reinflate_with_velocity(&mut self, velocity: f32) -> bool {
+        let ok = self.timeline.reinflate_with_velocity(velocity);
         if ok && !self.timeline.is_shrinking() {
             self.shrink_started_at = None;
             dlog!(
-                "phase: Shrink -> Grow (reinflate) elapsed_ms={:.1} scale={:.3}x",
+                "phase: Shrink -> Grow (reinflate) vel={:.0} target_scale={:.3}x elapsed_ms={:.1} scale={:.3}x",
+                velocity,
+                self.timeline.target_scale(),
                 self.timeline.pop_elapsed_ms(),
                 self.timeline.current_scale()
             );

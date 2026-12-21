@@ -30,6 +30,14 @@ pub const BUCKET_MS: u64 = 10;
 /// Hard cap on buffered buckets (safety against odd timestamps).
 const MAX_BUCKETS: usize = 256;
 
+/// Measured velocity attached to a completed shake trigger.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShakeTrigger {
+    /// Distance-weighted mean velocity across the triggering alternating run
+    /// (raw counts/sec).
+    pub velocity: f32,
+}
+
 /// Result of feeding one delta to the detector. `Triggered` is the only
 /// outcome that pops the overlay; the other variants exist so `--debug` can
 /// say exactly which gate rejected the motion.
@@ -49,10 +57,18 @@ pub enum PushOutcome {
     /// Enough fast swings, but the path is too wide/tall to be "in place".
     TooWide { box_w: f32, box_h: f32, max_box: f32 },
     /// A shake completed on this delta.
-    Triggered,
+    Triggered(ShakeTrigger),
 }
 
 impl PushOutcome {
+    /// Return the trigger payload when this outcome is `Triggered`.
+    pub fn trigger(&self) -> Option<ShakeTrigger> {
+        match *self {
+            PushOutcome::Triggered(t) => Some(t),
+            _ => None,
+        }
+    }
+
     /// Short stable tag for log throttling.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -60,7 +76,7 @@ impl PushOutcome {
             PushOutcome::Cooldown { .. } => "cooldown",
             PushOutcome::NotEnoughSwings { .. } => "not_enough_swings",
             PushOutcome::TooWide { .. } => "too_wide",
-            PushOutcome::Triggered => "triggered",
+            PushOutcome::Triggered(_) => "triggered",
         }
     }
 }
@@ -80,6 +96,7 @@ struct Seg {
     first: usize,
     last: usize,
     dist: f32,
+    dur_ms: f32,
     fast: bool,
 }
 
@@ -178,7 +195,7 @@ impl ShakeDetector {
     /// in-place shake. Zero deltas update nothing except pruning.
     #[cfg(test)]
     pub fn push(&mut self, dx: f32, dy: f32, t_ms: u64) -> bool {
-        self.push_detailed(dx, dy, t_ms) == PushOutcome::Triggered
+        self.push_detailed(dx, dy, t_ms).trigger().is_some()
     }
 
     /// Like [`ShakeDetector::push`], but reports which gate rejected the
@@ -186,7 +203,7 @@ impl ShakeDetector {
     #[cfg(test)]
     pub fn push_detailed(&mut self, dx: f32, dy: f32, t_ms: u64) -> PushOutcome {
         let out = self.push_detailed_peek(dx, dy, t_ms);
-        if out == PushOutcome::Triggered {
+        if out.trigger().is_some() {
             self.commit_trigger(t_ms);
         }
         out
@@ -244,18 +261,18 @@ impl ShakeDetector {
     /// needing a full initial shake inside the 280 ms shrink window. Enforces
     /// a stricter velocity and per-swing displacement floor so stopping-hand
     /// deceleration or micro-jitter during `Shrink` can never falsely reinflate.
-    pub fn push_reinflate(&mut self, dx: f32, dy: f32, t_ms: u64) -> bool {
+    pub fn push_reinflate(&mut self, dx: f32, dy: f32, t_ms: u64) -> Option<ShakeTrigger> {
         if t_ms < self.reinflate_after_ms {
-            return false;
+            return None;
         }
         if !self.ingest_delta(dx, dy, t_ms) {
-            return false;
+            return None;
         }
         let needed = self.params.min_reversals.min(2);
         let min_vel = self.params.min_velocity * 1.5;
         let min_swing_dist = (self.params.min_step_px * 4.5).max(16.0);
         self.evaluate_with_reversals(t_ms, needed, min_vel, min_swing_dist, false, true)
-            == PushOutcome::Triggered
+            .trigger()
     }
 
     fn ingest_delta(&mut self, dx: f32, dy: f32, t_ms: u64) -> bool {
@@ -352,6 +369,7 @@ impl ShakeDetector {
                     first: i,
                     last: i,
                     dist: ax,
+                    dur_ms: 0.0,
                     fast: false,
                 }),
             }
@@ -398,6 +416,7 @@ impl ShakeDetector {
             };
             let dur_ms = end_t.saturating_sub(start_t).max(BUCKET_MS) as f32;
             seg.dist = dist;
+            seg.dur_ms = dur_ms;
             seg.fast = dist >= min_swing_dist && dist * 1000.0 / dur_ms >= min_velocity;
             self.segs[k] = seg;
         }
@@ -460,6 +479,19 @@ impl ShakeDetector {
             };
         }
 
+        // Distance-weighted mean velocity across the triggering alternating run.
+        let mut total_dist = 0.0f32;
+        let mut total_dur_ms = 0.0f32;
+        for seg in &self.segs[run_start..seg_count] {
+            total_dist += seg.dist;
+            total_dur_ms += seg.dur_ms;
+        }
+        let velocity = if total_dur_ms > 0.0 {
+            (total_dist * 1000.0 / total_dur_ms).max(min_velocity)
+        } else {
+            min_velocity
+        };
+
         if clear_on_trigger {
             if enforce_cooldown {
                 self.last_trigger_ms = Some(now_ms);
@@ -467,7 +499,7 @@ impl ShakeDetector {
             self.buckets.clear();
             self.segs.clear();
         }
-        PushOutcome::Triggered
+        PushOutcome::Triggered(ShakeTrigger { velocity })
     }
 }
 
@@ -979,7 +1011,11 @@ mod tests {
 
         // Complete the shake: swings 3 and 4.
         assert_eq!(det.push_detailed(14.0, 0.0, 1_024).kind(), "not_enough_swings");
-        assert_eq!(det.push_detailed(-14.0, 0.0, 1_036), PushOutcome::Triggered);
+        let trig = det
+            .push_detailed(-14.0, 0.0, 1_036)
+            .trigger()
+            .expect("4th swing must trigger");
+        assert!(trig.velocity >= 450.0, "got velocity={}", trig.velocity);
 
         // Immediately after: cooldown.
         match det.push_detailed(14.0, 0.0, 1_048) {
@@ -1037,24 +1073,25 @@ mod tests {
     fn reinflate_triggers_on_quick_two_reversal_burst_and_ignores_slow_or_single_flick() {
         let mut det = default_detector();
         // Single flick back (1 reversal = 2 swings) must not reinflate.
-        assert!(!det.push_reinflate(18.0, 0.0, 100));
-        assert!(!det.push_reinflate(-18.0, 0.0, 112));
-        // Third fast alternating swing (2 reversals) triggers reinflate.
-        assert!(det.push_reinflate(18.0, 0.0, 124));
+        assert!(det.push_reinflate(18.0, 0.0, 100).is_none());
+        assert!(det.push_reinflate(-18.0, 0.0, 112).is_none());
+        // Third fast alternating swing (2 reversals) triggers reinflate with velocity.
+        let trig = det.push_reinflate(18.0, 0.0, 124).expect("must reinflate");
+        assert!(trig.velocity >= 450.0 * 1.5, "got velocity={}", trig.velocity);
 
         // Slow aiming back and forth stays ignored.
         let mut slow = default_detector();
-        assert!(!slow.push_reinflate(3.0, 0.0, 200));
-        assert!(!slow.push_reinflate(-3.0, 0.0, 212));
-        assert!(!slow.push_reinflate(3.0, 0.0, 224));
+        assert!(slow.push_reinflate(3.0, 0.0, 200).is_none());
+        assert!(slow.push_reinflate(-3.0, 0.0, 212).is_none());
+        assert!(slow.push_reinflate(3.0, 0.0, 224).is_none());
 
         // Stopping-hand micro-jitter (fast per-bucket rate, tiny 6-count travel)
         // must NOT trigger reinflate during Shrink.
         let mut jitter = default_detector();
-        assert!(!jitter.push_reinflate(6.0, 0.0, 300));
-        assert!(!jitter.push_reinflate(-6.0, 0.0, 310));
-        assert!(!jitter.push_reinflate(6.0, 0.0, 320));
-        assert!(!jitter.push_reinflate(-6.0, 0.0, 330));
+        assert!(jitter.push_reinflate(6.0, 0.0, 300).is_none());
+        assert!(jitter.push_reinflate(-6.0, 0.0, 310).is_none());
+        assert!(jitter.push_reinflate(6.0, 0.0, 320).is_none());
+        assert!(jitter.push_reinflate(-6.0, 0.0, 330).is_none());
     }
 
     #[test]
@@ -1103,41 +1140,64 @@ mod tests {
         det.arm_reinflate_after(2_000);
 
         // Stale pre-shrink high-velocity swings queued before 2000 ms are ignored.
-        assert!(!det.push_reinflate(25.0, 0.0, 1_960));
-        assert!(!det.push_reinflate(-25.0, 0.0, 1_975));
-        assert!(!det.push_reinflate(25.0, 0.0, 1_990));
+        assert!(det.push_reinflate(25.0, 0.0, 1_960).is_none());
+        assert!(det.push_reinflate(-25.0, 0.0, 1_975).is_none());
+        assert!(det.push_reinflate(25.0, 0.0, 1_990).is_none());
 
         // Mild deceleration swings (>= 2000 ms) below tightened 1.5x vel / 16px dist
         // also stay ignored.
-        assert!(!det.push_reinflate(12.0, 0.0, 2_010));
-        assert!(!det.push_reinflate(-12.0, 0.0, 2_022));
-        assert!(!det.push_reinflate(12.0, 0.0, 2_034));
+        assert!(det.push_reinflate(12.0, 0.0, 2_010).is_none());
+        assert!(det.push_reinflate(-12.0, 0.0, 2_022).is_none());
+        assert!(det.push_reinflate(12.0, 0.0, 2_034).is_none());
         det.reset();
-        assert!(!det.push_reinflate(15.0, 0.0, 2_050));
-        assert!(!det.push_reinflate(-15.0, 0.0, 2_075));
-        assert!(!det.push_reinflate(15.0, 0.0, 2_100));
+        assert!(det.push_reinflate(15.0, 0.0, 2_050).is_none());
+        assert!(det.push_reinflate(-15.0, 0.0, 2_075).is_none());
+        assert!(det.push_reinflate(15.0, 0.0, 2_100).is_none());
 
         // Fresh high-velocity alternating burst >= 2000 ms triggers reinflate.
         det.reset();
-        assert!(!det.push_reinflate(20.0, 0.0, 2_120));
-        assert!(!det.push_reinflate(-20.0, 0.0, 2_132));
-        assert!(det.push_reinflate(20.0, 0.0, 2_144));
+        assert!(det.push_reinflate(20.0, 0.0, 2_120).is_none());
+        assert!(det.push_reinflate(-20.0, 0.0, 2_132).is_none());
+        assert!(det.push_reinflate(20.0, 0.0, 2_144).is_some());
     }
 
     #[test]
     fn transient_filter_soft_reset_preserves_inflight_shake_without_spam() {
         let mut det = default_detector();
         // 4 fast swings complete a shake at t=1036, but cursor grazed a link.
-        assert_ne!(det.push_detailed_peek(14.0, 0.0, 1_000), PushOutcome::Triggered);
-        assert_ne!(det.push_detailed_peek(-14.0, 0.0, 1_012), PushOutcome::Triggered);
-        assert_ne!(det.push_detailed_peek(14.0, 0.0, 1_024), PushOutcome::Triggered);
-        assert_eq!(det.push_detailed_peek(-14.0, 0.0, 1_036), PushOutcome::Triggered);
+        assert!(det.push_detailed_peek(14.0, 0.0, 1_000).trigger().is_none());
+        assert!(det.push_detailed_peek(-14.0, 0.0, 1_012).trigger().is_none());
+        assert!(det.push_detailed_peek(14.0, 0.0, 1_024).trigger().is_none());
+        assert!(det.push_detailed_peek(-14.0, 0.0, 1_036).trigger().is_some());
 
         // Soft reset keeps trailing swings without arming cooldown.
         det.soft_reset_transient_filter();
         // One more swing alone does not spam a second trigger immediately.
-        assert_ne!(det.push_detailed_peek(14.0, 0.0, 1_048), PushOutcome::Triggered);
+        assert!(det.push_detailed_peek(14.0, 0.0, 1_048).trigger().is_none());
         // Second swing back onto an arrow completes immediately (only 2 extra swings, not 4).
-        assert_eq!(det.push_detailed_peek(-14.0, 0.0, 1_060), PushOutcome::Triggered);
+        assert!(det.push_detailed_peek(-14.0, 0.0, 1_060).trigger().is_some());
+    }
+
+    #[test]
+    fn shake_trigger_reports_proportional_velocity_for_gentle_moderate_and_fast_shakes() {
+        let run_amp = |amp: f32| -> f32 {
+            let mut det = default_detector();
+            for i in 0..4 {
+                let dx = if i % 2 == 0 { amp } else { -amp };
+                if let Some(trig) = det.push_detailed_peek(dx, 0.0, 1_000 + i as u64 * 12).trigger() {
+                    return trig.velocity;
+                }
+            }
+            panic!("expected shake trigger for amp={amp}");
+        };
+        let gentle = run_amp(7.0);
+        let moderate = run_amp(18.0);
+        let fast = run_amp(42.0);
+        assert!(
+            gentle < moderate && moderate < fast,
+            "expected monotonic trigger velocities: gentle={gentle} moderate={moderate} fast={fast}"
+        );
+        assert!(gentle >= 450.0, "gentle={gentle}");
+        assert!(fast >= 2800.0, "fast={fast}");
     }
 }

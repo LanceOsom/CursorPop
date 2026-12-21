@@ -38,9 +38,9 @@ smoothly enlarges the mouse cursor when you shake it in place — the macOS
 | `src/config.rs` | Load / auto-generate `%APPDATA%\CursorPop\config.toml`, `config_version` v10 + backward-compatible v1–v9 migrations (`max_scale`, `hold_ms`, `shrink_ms`, untouched legacy sensitivity defaults, `arrow_only_pop`, `hide_cursor_during_pop`, `drop_shadow`), clamping, commented template |
 | `src/mag.rs` | Lazy `LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` wrapper for `Magnification.dll` (`MagInitialize` / `MagShowSystemCursor` / `MagUninitialize`), `MagUIClass` conflict detection + 10 s fail-open cooldown, `MagCursorGuard` RAII restoration, lock-free `WM_DESTROY` / `WM_ENDSESSION` emergency restore/unload hooks |
 | `src/raw_input.rs` | Hidden `HWND_MESSAGE` window + `RIDEV_INPUTSINK` registration, explicit relative-flag check, `RAWMOUSE` delta parsing into a bounded queue, error/delta debug logging |
-| `src/shake.rs` | Pure, unit-tested in-place shake detector (ring buffer of 10 ms buckets, 900 ms window, 6000-count box cap / `0.0` disabled, strict direction alternation, apex-pause compensation, diagonal-safe speed, timestamp-gated `arm_reinflate_after` & tightened `push_reinflate`) |
+| `src/shake.rs` | Pure, unit-tested in-place shake detector (ring buffer of 10 ms buckets, 900 ms window, 6000-count box cap / `0.0` disabled, strict direction alternation, apex-pause compensation, diagonal-safe speed, distance-weighted `ShakeTrigger { velocity }`, timestamp-gated `arm_reinflate_after` & tightened `push_reinflate`) |
 | `src/suppress.rs` | `SHQueryUserNotificationState` (D3D fullscreen + presentation mode), read-only Game Mode registry detection + fullscreen foreground check, foreground/running process matching against `ignore_apps`, fail-closed on query errors, short-TTL cached `Suppressor` report for `--debug` |
-| `src/timeline.rs` | Pure, zero-alloc `PopTimeline` state machine (`150 ms` cubic ease-out grow, `550 ms` oscillating-shake-aware proportionally capped hold, `240 ms` normalized critically damped `ζ = 1.0, ω = 7.0` shrink with unconditional `Done` guarantee, bounded mid-shrink re-inflation) |
+| `src/timeline.rs` | Pure, zero-alloc `PopTimeline` state machine (velocity-proportional target scaling `1.8x–3.5x` via quadratic ease-out over `450–2800 counts/s`, `150 ms` cubic ease-out grow, `550 ms` oscillating-shake-aware proportionally capped hold with smooth upward target ratchet, `240 ms` normalized critically damped `ζ = 1.0, ω = 7.0` shrink from actual reached scale with unconditional `Done` guarantee, bounded mid-shrink re-inflation) |
 | `src/imaging.rs` | Pure, zero-alloc premultiplied BGRA clamped Catmull-Rom bicubic upscaling, area-average downscaling, opt-in alpha-derived drop shadow, and subpixel hotspot/DPI placement math |
 | `src/overlay.rs` | Win32 cursor observation (`arrow_only_pop` live `IDC_ARROW` / `OCR_NORMAL` substitution, mid-pop `CURSOR_SHOWING` self-abort protection during Mag hiding), cursor-agnostic live `HCURSOR` capture (32bpp/24bpp/1bpp + native `.cur` frames), temporary layered window + DIB, zero-blink `DwmFlush` start/end Magnification handoff, `overlay_wndproc` (`WM_DESTROY`/`WM_ENDSESSION`), `DwmFlush` frame pacing, mid-pop DPI/monitor rebase, shrink & pop wall-clock watchdogs, `SW_HIDE` fail-fast teardown |
 | `src/tray.rs` | `Shell_NotifyIconW` tray icon (loads embedded `IDI_ICON1` resource via `LoadImageW`, falls back to `IDI_APPLICATION`), `WM_DESTROY` / `WM_ENDSESSION` emergency Magnification teardown, and right-click menu (Test Pop, Pause/Resume, Open config.toml, Reload Config, Quit) |
@@ -164,23 +164,34 @@ is active.
 
 Apple-like shake-to-locate timing (`config.toml` v10 defaults, customizable):
 
+* **Velocity-Proportional Target Scale (`velocity_to_target_scale`):** Gentle
+  shakes near `min_velocity` (`450 counts/s`) pop to a modest **`1.8x`**;
+  faster shakes scale smoothly along a quadratic ease-out curve
+  (`1 - (1 - t)^2`) up to **`max_scale` (`3.5x`)** at `2800 counts/s` (using the
+  distance-weighted mean velocity in `ShakeTrigger { velocity }`). During `Grow`
+  or `Hold`, a qualified high-energy burst (`>= 2` reversals, `>= 24` counts,
+  `>= 1.25x` velocity) smoothly ratchets `target_scale` upward (never down,
+  never above `max_scale`) without resetting `max_hold_total_ms`. The overlay
+  DIB is pre-allocated at `max_scale` so upward ratchets cause zero GDI/heap
+  reallocation. Slow post-shake aiming never ratchets scale or extends `Hold`.
 * **Grow (`grow_ms`, default `150 ms`):** snappy cubic ease-out pop (fast
-  initial expansion with a soft cushion into `max_scale`, default `3.5`).
-* **Velocity-Aware Hold (`hold_ms`, default `550 ms`):** stays at peak size
-  and refreshes only while continued **oscillating** shake energy is detected
-  (`>= 2` reversals, `>= 24` counts, `>= 1.25x` velocity inside a real window —
-  single post-shake aiming corrections and linear pointer moves do not extend
-  `Hold`). The hold ceiling scales proportionally with `hold_ms`:
-  `(hold_ms * 2.0).min(1100.0).max(hold_ms)`.
+  initial expansion with a soft cushion into the dynamic `target_scale`).
+* **Velocity-Aware Hold (`hold_ms`, default `550 ms`):** stays at the current
+  `target_scale` (gliding smoothly if ratcheted upward) and refreshes only while
+  continued **oscillating** shake energy is detected (`>= 2` reversals, `>= 24`
+  counts, `>= 1.25x` velocity inside a real window — single post-shake aiming
+  corrections and linear pointer moves do not extend `Hold`). The hold ceiling
+  scales proportionally with `hold_ms`: `(hold_ms * 2.0).min(1100.0).max(hold_ms)`.
 * **Shrink (`shrink_ms`, default `240 ms`):** normalized critically damped
   settle (`ζ = 1.0`, `ω = 7.0`, `(f(t) - f(1)) / (1 - f(1))` where
-  `f(t) = (1 + ωt)e^(-ωt)`) that departs immediately on frame 1 (`>= 25%` drop
-  by `t = 0.15`), reaches exact `1.0x` at `t = 1.0` with zero sticky tail, and
-  unconditionally transitions to `Done` once `elapsed >= shrink_ms`. Backed by
-  a monotonic `shrink_started_at` watchdog, an absolute `pop_started_at`
-  wall-clock cap, `SW_HIDE` teardown on every `false` return and `Drop`, and
-  fail-fast teardown on `GetCursorPos` / `UpdateLayeredWindow` errors during
-  `Shrink`.
+  `f(t) = (1 + ωt)e^(-ωt)`) starting from the **actual reached scale** (zero
+  jump toward `max_scale` on partial-scale pops), departing immediately on
+  frame 1 (`>= 25%` drop by `t = 0.15`), reaching exact `1.0x` at `t = 1.0`
+  with zero sticky tail, and unconditionally transitioning to `Done` once
+  `elapsed >= shrink_ms`. Backed by a monotonic `shrink_started_at` watchdog,
+  an absolute `pop_started_at` wall-clock cap, `SW_HIDE` teardown on every
+  `false` return and `Drop`, and fail-fast teardown on `GetCursorPos` /
+  `UpdateLayeredWindow` errors during `Shrink`.
 * **Bounded Mid-Shrink Re-Inflation:** deliberate high-velocity alternating
   follow-up shakes during `Shrink` (2-reversal / 3-swing burst via
   `push_reinflate` at `1.5x` velocity and `>= 16 px` per swing, gated by
@@ -284,10 +295,12 @@ Without the flag nothing is opened or written. The trace records:
   (`dx`, `dy`, `usFlags`, `t_ms`), and every skipped report (non-mouse,
   absolute/tablet/RDP, zero delta, `GetRawInputData` failures with
   `GetLastError` and `cbSizeHeader`);
-* shake: each trigger with the delta and event age, `arrow_only_pop`
-  skip lines with the active cursor kind, plus throttled non-trigger reasons
-  (`NotEnoughSwings { fast_swings, needed, box }`, `TooWide { box, max }`,
-  `Cooldown { remaining_ms }`) and the 200 ms post-animation guard rejection;
+* shake: each trigger with the delta, measured `vel`, and event age,
+  `arrow_only_pop` skip lines with the active cursor kind, dynamic
+  `trigger vel -> target_scale` and mid-pop `ratchet target_scale` lines,
+  plus throttled non-trigger reasons (`NotEnoughSwings { fast_swings, needed, box }`,
+  `TooWide { box, max }`, `Cooldown { remaining_ms }`) and the 200 ms
+  post-animation guard rejection;
 * suppression: sampled state/foreground/verdict on startup, once per second
   while the mouse moves (logged on change or heartbeat), and re-checked at
   every trigger;
@@ -379,43 +392,41 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
 
 ## Verification Status
 
-* `cargo test` — **114 passed, 0 failed, 0 ignored** (0 warnings; includes all
-  109 prior tests plus v10 `hide_cursor_during_pop` defaults/migration/overrides,
-  `MagCursorSession`/`MagCursorGuard` lazy load, idempotent RAII restore,
-  `MagUIClass` conflict bypass + 10 s cooldown, load/hide failure unload +
-  cooldown recovery, and mid-pop `CURSOR_SHOWING` self-abort protection).
-* `cargo build --release` — **0 errors, 0 warnings** (built in place; no live
-  `cursorpop.exe` running); `target\release\cursorpop.exe` is **609,280 bytes
-  (595.0 KiB)**, SHA-256
-  `1B8980FE0F734D986CF2719358B591376947AE7E041ECB85AF6EDE032DE70AF1`,
+* `cargo test` — **118 passed, 0 failed, 0 ignored** (0 warnings; includes all
+  114 prior tests plus `ShakeTrigger { velocity }` monotonic ordering across
+  gentle/moderate/fast shakes, `velocity_to_target_scale` low/mid/high/clamp
+  mapping, mid-pop upward target ratchet respecting `max_hold_total_ms`, and
+  partial-scale `Shrink` decaying smoothly to `1.0x` with zero jump).
+* `cargo build --release --target-dir %TEMP%\cursorpop-release-check` —
+  **0 errors, 0 warnings** (built isolated because live `cursorpop.exe`
+  PID `37228` kept `target\release\cursorpop.exe` locked and untouched);
+  `%TEMP%\cursorpop-release-check\release\cursorpop.exe` is **612,352 bytes
+  (598.0 KiB)**, SHA-256
+  `F51AB9B7CF9E8542825517FE37B357883EB95614D840DD2364FB05832D4520B3`,
   `RT_GROUP_ICON id=1` present (`118 B`, 8 entries).
 * Memory benchmark (`cargo test memory_footprint -- --nocapture`, debug
   harness with clamped bicubic + `drop_shadow = true` + live
   `Magnification.dll` `MagCursorGuard` hide/restore):
-  * `before_idle` (pre-lazy-load): `PrivateUsage = 1,642,496 B (1.57 MiB)`,
-    `WorkingSetSize = 9,048,064 B (8.63 MiB)`
-  * `after_warmup` (DLL loaded + 1 cycle): `PrivateUsage = 2,007,040 B (1.91 MiB)`,
-    `WorkingSetSize = 11,235,328 B (10.71 MiB)` (`lazy_load_delta = +364,544 B`)
-  * `after_20`: `PrivateUsage = 2,007,040 B (1.91 MiB)`,
-    `WorkingSetSize = 11,243,520 B (10.72 MiB)`
-  * `after_unload`: `PrivateUsage = 1,765,376 B (1.68 MiB)`,
-    `WorkingSetSize = 10,186,752 B (9.71 MiB)`
-  * net post-warmup `PrivateUsage` growth: **0 B** (two consecutive runs `0 B`;
-    one run saw `12,288 B` transient debug-harness jitter; standalone 220-cycle
-    `MagShowSystemCursor` probe confirmed **`0 B`** growth from cycle 1 through
-    cycle 220).
-* Windows 11 live probe verified `GetCursorInfo()` keeps `CURSOR_SHOWING = 1`
-  and non-null `hCursor` during `MagShowSystemCursor(FALSE)` (including after
-  2x `DwmFlush()`).
+  * `before_idle` (pre-lazy-load): `PrivateUsage = 1,638,400–1,650,688 B`
+    (`1.56–1.57 MiB`), `WorkingSetSize = 9,023,488–9,031,680 B`
+  * `after_warmup` (DLL loaded + 1 cycle): `PrivateUsage = 1,994,752–2,011,136 B`
+    (`lazy_load_delta = +356,352–360,448 B`)
+  * `after_20`: `PrivateUsage = 1,994,752–2,011,136 B`
+  * `after_unload`: `PrivateUsage = 1,753,088–1,777,664 B`
+  * net post-warmup `PrivateUsage` growth: **0 B** (2/3 runs `0 B`; 1 run saw
+    `12,288 B` transient debug-harness jitter; standalone 220-cycle
+    `MagShowSystemCursor` probe previously confirmed **`0 B`** growth).
 * Forbidden-API scan over `src/*.rs` confirmed zero calls to `SetSystemCursor`,
   `SPI_SETCURSORS`, `ShowCursor`, `WH_MOUSE_LL`, or registry writes (mentions
   appear only in doc comments).
+* Live `cursorpop.exe` (PID `37228`) was neither force-killed nor replaced.
 * `devkit.check()` and `devkit.audit()` results are recorded in the handoff
   for this change.
 
 Not verified (new build not launched):
 
-* Live desktop visual feel of zero-duplicate `MagShowSystemCursor` start/end
+* Live desktop visual feel of velocity-proportional `1.8x–3.5x` scaling,
+  mid-pop upward target ratcheting, zero-duplicate `MagShowSystemCursor`
   `DwmFlush()` handoff, running alongside live Windows Magnifier (`Magnify.exe`),
   **Reload Config** hot-toggle unload, multi-monitor/DPI rebase while hidden,
   and real-world app/game suppression.
