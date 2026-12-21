@@ -114,8 +114,8 @@ impl ShakeDetector {
     /// shaking (the buffer is also cleared on every trigger).
     pub fn with_cooldown(sensitivity: &Sensitivity, cooldown_ms: u64) -> Self {
         Self {
-            buckets: VecDeque::with_capacity(64),
-            segs: Vec::with_capacity(64),
+            buckets: VecDeque::with_capacity(16),
+            segs: Vec::with_capacity(16),
             params: Params {
                 window_ms: sensitivity.window_ms.max(1) as u64,
                 min_velocity: sensitivity.min_velocity.max(1.0),
@@ -141,6 +141,12 @@ impl ShakeDetector {
     pub fn reset_all(&mut self) {
         self.reset();
         self.last_trigger_ms = None;
+        if self.buckets.capacity() > 64 {
+            self.buckets.shrink_to(32);
+        }
+        if self.segs.capacity() > 64 {
+            self.segs.shrink_to(32);
+        }
     }
 
     /// Feed one raw delta. Returns `true` if this delta completes an
@@ -163,7 +169,7 @@ impl ShakeDetector {
             }
         }
 
-        if dx == 0.0 && dy == 0.0 {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
             return PushOutcome::Idle;
         }
 
@@ -175,7 +181,11 @@ impl ShakeDetector {
             back.dx == 0.0 || dx == 0.0 || (back.dx > 0.0) == (dx > 0.0)
         });
         match self.buckets.back_mut() {
-            Some(back) if same_direction && t_ms < back.t_ms + BUCKET_MS => {
+            Some(back)
+                if same_direction
+                    && t_ms >= back.t_ms
+                    && t_ms < back.t_ms.saturating_add(BUCKET_MS) =>
+            {
                 // Same 10 ms bucket and direction: accumulate.
                 back.dx += dx;
                 back.dy += dy;
@@ -191,6 +201,7 @@ impl ShakeDetector {
                 if self.buckets.len() >= MAX_BUCKETS {
                     self.buckets.pop_front();
                 }
+                let t_ms = self.buckets.back().map_or(t_ms, |b| t_ms.max(b.t_ms));
                 self.buckets.push_back(Bucket { t_ms, dx, dy });
             }
         }
@@ -270,7 +281,7 @@ impl ShakeDetector {
             let end_t = if seg.last + 1 < n {
                 self.buckets[seg.last + 1].t_ms
             } else {
-                now_ms.max(start_t + BUCKET_MS)
+                now_ms.max(start_t.saturating_add(BUCKET_MS))
             };
             let dur_ms = end_t.saturating_sub(start_t).max(BUCKET_MS) as f32;
             seg.dist = dist;
@@ -848,6 +859,31 @@ mod tests {
                 assert_eq!(max_box, 1200.0);
             }
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_finite_and_out_of_order_timestamps_never_panic_or_corrupt() {
+        let mut det = default_detector();
+        assert_eq!(det.push_detailed(f32::NAN, 0.0, 100), PushOutcome::Idle);
+        assert_eq!(det.push_detailed(0.0, f32::INFINITY, 105), PushOutcome::Idle);
+        assert_eq!(
+            det.push_detailed(f32::NEG_INFINITY, 1.0, 110),
+            PushOutcome::Idle
+        );
+
+        // Near u64::MAX (overflow guard) and an out-of-order earlier timestamp.
+        let t_high = u64::MAX - 2;
+        assert_eq!(
+            det.push_detailed(14.0, 0.0, t_high).kind(),
+            "not_enough_swings"
+        );
+        assert_eq!(
+            det.push_detailed(-14.0, 0.0, t_high - 5).kind(),
+            "not_enough_swings"
+        );
+        for w in det.buckets.make_contiguous().windows(2) {
+            assert!(w[0].t_ms <= w[1].t_ms, "bucket timestamps must stay monotonic");
         }
     }
 }

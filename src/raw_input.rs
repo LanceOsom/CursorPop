@@ -20,6 +20,7 @@ use std::io;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
+use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
 };
@@ -35,9 +36,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::dlog;
 
-const CLASS_NAME: &str = "CursorPopRawInputSink";
 /// Plenty for real devices; pathological overflow simply drops the oldest.
 const QUEUE_CAP: usize = 512;
+/// Hard cap on oversized `RAWINPUT` packet allocations.
+const MAX_RAWINPUT_BYTES: usize = 4096;
 
 /// One relative mouse motion report.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,11 +66,11 @@ impl RawInputSink {
     pub fn create() -> io::Result<Self> {
         unsafe {
             let hinstance = GetModuleHandleW(null());
-            let class_name = wide(CLASS_NAME);
+            let class_name = w!("CursorPopRawInputSink");
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(sink_wndproc),
                 hInstance: hinstance,
-                lpszClassName: class_name.as_ptr(),
+                lpszClassName: class_name,
                 ..zeroed()
             };
             if RegisterClassW(&wc) == 0 {
@@ -78,11 +80,11 @@ impl RawInputSink {
                 }
             }
 
-            let title = wide("CursorPop Raw Input Sink");
+            let title = w!("CursorPop Raw Input Sink");
             let hwnd = CreateWindowExW(
                 0,
-                class_name.as_ptr(),
-                title.as_ptr(),
+                class_name,
+                title,
                 0,
                 0,
                 0,
@@ -133,7 +135,9 @@ impl Drop for RawInputSink {
         unsafe {
             // Destroying the target window drops the RIDEV_INPUTSINK
             // registration along with it.
-            DestroyWindow(self.hwnd);
+            if !self.hwnd.is_null() {
+                DestroyWindow(self.hwnd);
+            }
         }
     }
 }
@@ -190,6 +194,12 @@ pub unsafe fn handle_raw_message(lparam: LPARAM, t_ms: u64) {
         let err = GetLastError();
         dlog!(
             "raw: GetRawInputData size probe failed: ret={probe:#x} size={size} GetLastError={err} cbSizeHeader={header_size}"
+        );
+        return;
+    }
+    if (size as usize) > MAX_RAWINPUT_BYTES {
+        dlog!(
+            "raw: skip oversized report size={size} (cap={MAX_RAWINPUT_BYTES}) cbSizeHeader={header_size}"
         );
         return;
     }
@@ -266,25 +276,42 @@ fn push(d: MouseDelta) {
     });
 }
 
-/// Move every queued delta into `f`, in arrival order. Allocation-free.
-pub fn drain_into<F: FnMut(MouseDelta)>(mut f: F) {
+/// Pop one queued delta and release the `RefCell` borrow immediately so
+/// callers can invoke Win32 APIs (which may re-enter `sink_wndproc`) safely.
+pub fn pop_delta() -> Option<MouseDelta> {
     QUEUE.with(|q| {
         let mut q = q.borrow_mut();
-        while let Some(d) = q.pop_front() {
-            f(d);
+        let d = q.pop_front();
+        if q.is_empty() && q.capacity() > 32 {
+            q.shrink_to(16);
+        }
+        d
+    })
+}
+
+/// Discard all queued deltas and release excess capacity.
+pub fn clear() {
+    QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        q.clear();
+        if q.capacity() > 32 {
+            q.shrink_to(16);
         }
     });
+}
+
+/// Move every queued delta into `f`, in arrival order, without holding the
+/// queue borrow across callbacks.
+pub fn drain_into<F: FnMut(MouseDelta)>(mut f: F) {
+    while let Some(d) = pop_delta() {
+        f(d);
+    }
 }
 
 /// Number of deltas waiting to be drained (diagnostics / tests).
 #[cfg(test)]
 pub fn pending() -> usize {
     QUEUE.with(|q| q.borrow().len())
-}
-
-/// UTF-16, NUL-terminated.
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(test)]
@@ -361,6 +388,34 @@ mod tests {
                 }
             });
             assert_eq!(first, Some(10), "oldest entries must be dropped first");
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn drain_into_allows_reentrant_push_without_borrow_panic() {
+        std::thread::spawn(|| {
+            push(MouseDelta {
+                dx: 1,
+                dy: 0,
+                t_ms: 10,
+            });
+            let mut seen = Vec::new();
+            let mut pushed_once = false;
+            drain_into(|d| {
+                seen.push(d.dx);
+                if !pushed_once {
+                    pushed_once = true;
+                    push(MouseDelta {
+                        dx: 2,
+                        dy: 0,
+                        t_ms: 20,
+                    });
+                }
+            });
+            assert_eq!(seen, vec![1, 2]);
+            assert_eq!(pending(), 0);
         })
         .join()
         .unwrap();

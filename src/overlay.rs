@@ -29,21 +29,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
+use windows_sys::core::w;
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, POINT, SIZE,
+};
 use windows_sys::Win32::Graphics::Dwm::{DwmFlush, DwmIsCompositionEnabled};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW,
-    MonitorFromPoint, ReleaseDC, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST,
-    AC_SRC_ALPHA, AC_SRC_OVER,
+    MonitorFromPoint, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAP, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+    MONITOR_DEFAULTTONEAREST, RGBQUAD,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows_sys::Win32::System::ProcessStatus::{
+    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorInfo, GetCursorPos, GetIconInfo,
-    LoadCursorW, RegisterClassW, SetWindowPos, ShowWindow, UpdateLayeredWindow, CURSORINFO,
-    CURSOR_SHOWING, HCURSOR, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND, IDC_IBEAM, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    LoadCursorW, RegisterClassW, SetWindowPos, ShowWindow, UpdateLayeredWindow, WindowFromPoint,
+    CURSORINFO, CURSOR_SHOWING, CURSOR_SUPPRESSED, HCURSOR, HWND_TOPMOST, ICONINFO, IDC_APPSTARTING,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_UPARROW, IDC_WAIT, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -187,60 +196,115 @@ pub fn classify_cursor_handle(
     }
 }
 
-/// Classify the active system cursor without mutating any cursor state.
-/// Returns `Unavailable` when the cursor is hidden or unreadable.
-pub fn active_cursor_kind() -> CursorKind {
+/// Single-shot observation of the active system cursor from `GetCursorInfo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorObservation {
+    pub kind: CursorKind,
+    pub reason: &'static str,
+    pub hcursor: usize,
+    pub flags: u32,
+    pub pos: (i32, i32),
+    raw_hcursor: HCURSOR,
+}
+
+/// True when a `CURSORINFO` handle/flag pair represents a visible, unsuppressed cursor.
+#[inline]
+fn is_cursor_visible(hcursor: HCURSOR, flags: u32) -> bool {
+    !hcursor.is_null() && (flags & CURSOR_SHOWING) != 0 && (flags & CURSOR_SUPPRESSED) == 0
+}
+
+/// Classify a non-arrow handle into a static diagnostic reason string (zero
+/// heap allocation). Standard non-arrow `LoadCursorW` handles are only probed
+/// when `kind == CursorKind::Other`.
+unsafe fn classify_non_arrow_reason(hcursor: HCURSOR, kind: CursorKind) -> &'static str {
+    match kind {
+        CursorKind::Arrow => "arrow",
+        CursorKind::Hand => "hand",
+        CursorKind::IBeam => "ibeam",
+        CursorKind::Unavailable => "hidden_or_null",
+        CursorKind::Other => {
+            if hcursor == LoadCursorW(null_mut(), IDC_WAIT) {
+                "wait"
+            } else if hcursor == LoadCursorW(null_mut(), IDC_APPSTARTING) {
+                "appstarting"
+            } else if hcursor == LoadCursorW(null_mut(), IDC_SIZEWE)
+                || hcursor == LoadCursorW(null_mut(), IDC_SIZENS)
+                || hcursor == LoadCursorW(null_mut(), IDC_SIZENWSE)
+                || hcursor == LoadCursorW(null_mut(), IDC_SIZENESW)
+                || hcursor == LoadCursorW(null_mut(), IDC_SIZEALL)
+            {
+                "resize"
+            } else if hcursor == LoadCursorW(null_mut(), IDC_CROSS) {
+                "crosshair"
+            } else if hcursor == LoadCursorW(null_mut(), IDC_NO) {
+                "no"
+            } else if hcursor == LoadCursorW(null_mut(), IDC_UPARROW) {
+                "uparrow"
+            } else if hcursor == LoadCursorW(null_mut(), IDC_HELP) {
+                "help"
+            } else {
+                "custom_or_other"
+            }
+        }
+    }
+}
+
+/// Observe and classify the active system cursor in a single `GetCursorInfo`
+/// call without mutating any cursor state.
+pub fn observe_active_cursor() -> CursorObservation {
     unsafe {
-        let arrow = LoadCursorW(null_mut(), IDC_ARROW);
-        let hand = LoadCursorW(null_mut(), IDC_HAND);
-        let ibeam = LoadCursorW(null_mut(), IDC_IBEAM);
         let mut ci: CURSORINFO = zeroed();
         ci.cbSize = size_of::<CURSORINFO>() as u32;
         if GetCursorInfo(&mut ci) == 0 {
-            return CursorKind::Unavailable;
+            return CursorObservation {
+                kind: CursorKind::Unavailable,
+                reason: "hidden_or_null",
+                hcursor: 0,
+                flags: 0,
+                pos: (0, 0),
+                raw_hcursor: null_mut(),
+            };
         }
-        if ci.hCursor.is_null() || (ci.flags & CURSOR_SHOWING) == 0 {
-            return CursorKind::Unavailable;
+        if !is_cursor_visible(ci.hCursor, ci.flags) {
+            return CursorObservation {
+                kind: CursorKind::Unavailable,
+                reason: "hidden_or_null",
+                hcursor: ci.hCursor as usize,
+                flags: ci.flags,
+                pos: (ci.ptScreenPos.x, ci.ptScreenPos.y),
+                raw_hcursor: null_mut(),
+            };
         }
-        classify_cursor_handle(ci.hCursor, arrow, hand, ibeam)
+        let arrow = LoadCursorW(null_mut(), IDC_ARROW);
+        let hand = LoadCursorW(null_mut(), IDC_HAND);
+        let ibeam = LoadCursorW(null_mut(), IDC_IBEAM);
+        let kind = classify_cursor_handle(ci.hCursor, arrow, hand, ibeam);
+        let reason = classify_non_arrow_reason(ci.hCursor, kind);
+        CursorObservation {
+            kind,
+            reason,
+            hcursor: ci.hCursor as usize,
+            flags: ci.flags,
+            pos: (ci.ptScreenPos.x, ci.ptScreenPos.y),
+            raw_hcursor: ci.hCursor,
+        }
     }
 }
 
-/// Snapshot the active system cursor. Never fails: falls back to the vector
-/// arrow if anything about the cursor is unreadable or unsupported.
-pub fn capture_cursor_image() -> CursorImage {
-    unsafe { capture_cursor_image_inner() }
+/// Emit a single-line `--debug` log entry for a rejected cursor handle with
+/// zero heap allocation.
+pub fn log_rejected_cursor(stage: &str, obs: &CursorObservation) {
+    dlog!(
+        "cursor: rejected at {stage} class={:?} reason={} hCursor=0x{:X} flags=0x{:X}",
+        obs.kind,
+        obs.reason,
+        obs.hcursor,
+        obs.flags
+    );
 }
 
-unsafe fn capture_cursor_image_inner() -> CursorImage {
-    let mut ci: CURSORINFO = zeroed();
-    ci.cbSize = size_of::<CURSORINFO>() as u32;
-    if GetCursorInfo(&mut ci) == 0 {
-        dlog!(
-            "cursor: GetCursorInfo failed: {} -> fallback vector arrow 32x32",
-            io::Error::last_os_error()
-        );
-        return CursorImage::fallback_arrow();
-    }
-    if ci.hCursor.is_null() || (ci.flags & CURSOR_SHOWING) == 0 {
-        dlog!(
-            "cursor: no visible cursor (hCursor=0x{:X} flags=0x{:X}) -> fallback vector arrow 32x32",
-            ci.hCursor as usize,
-            ci.flags
-        );
-        return CursorImage::fallback_arrow();
-    }
-
-    // Always try the real bitmap first, even when `hCursor` equals the
-    // standard IDC_ARROW handle. With a custom Windows cursor scheme active,
-    // LoadCursorW(NULL, IDC_ARROW) returns the scheme's arrow, so the old
-    // handle-equality shortcut threw away the custom artwork and drew the
-    // built-in vector arrow instead. GetIconInfo + GetDIBits reads whatever
-    // cursor is actually active; the vector arrow is only a fallback.
-    cursor_image_from_handle(ci.hCursor)
-}
-
-/// Resolve an active cursor handle into a `CursorImage`.
+/// Resolve an active cursor handle into a `CursorImage` using a single
+/// `GetIconInfo` call (RAII-guarded).
 ///
 /// Order of preference:
 /// 1. Real bitmap snapshot of `hcursor` (`GetIconInfo` + `GetDIBits`, 32-bit
@@ -249,7 +313,24 @@ unsafe fn capture_cursor_image_inner() -> CursorImage {
 ///    bitmap is unreadable, unsupported (e.g. monochrome) or empty.
 /// 3. Default 32x32 vector arrow.
 unsafe fn cursor_image_from_handle(hcursor: HCURSOR) -> CursorImage {
-    match snapshot_cursor(hcursor) {
+    if hcursor.is_null() {
+        dlog!("cursor: null hCursor -> fallback vector arrow 32x32");
+        return CursorImage::fallback_arrow();
+    }
+    let mut ii: ICONINFO = zeroed();
+    if GetIconInfo(hcursor, &mut ii) == 0 {
+        dlog!(
+            "cursor: GetIconInfo(0x{:X}) failed: {} -> fallback vector arrow 32x32",
+            hcursor as usize,
+            io::Error::last_os_error()
+        );
+        return CursorImage::fallback_arrow();
+    }
+    let _guard = IconBitmaps {
+        color: ii.hbmColor,
+        mask: ii.hbmMask,
+    };
+    match snapshot_icon_info(&ii) {
         Some(img) if !img.is_empty() => {
             let (bw, bh) = img.base_size();
             let (hx, hy) = img.hotspot();
@@ -264,22 +345,25 @@ unsafe fn cursor_image_from_handle(hcursor: HCURSOR) -> CursorImage {
                 "cursor: snapshot of hCursor=0x{:X} is empty (fully transparent) -> vector arrow fallback",
                 hcursor as usize
             );
-            fallback_for_cursor(hcursor)
+            fallback_from_icon_info(&ii)
         }
         None => {
             dlog!(
                 "cursor: snapshot of hCursor=0x{:X} failed/unsupported -> vector arrow fallback",
                 hcursor as usize
             );
-            fallback_for_cursor(hcursor)
+            fallback_from_icon_info(&ii)
         }
     }
 }
 
-/// Vector-arrow fallback, sized from the cursor's reported bitmap dimensions
-/// when available (DPI / accessibility cursor sizing) and 32x32 otherwise.
-unsafe fn fallback_for_cursor(hcursor: HCURSOR) -> CursorImage {
-    match icon_dims_and_cleanup(hcursor) {
+/// Vector-arrow fallback sized from an already-queried `ICONINFO` (handles
+/// monochrome double-height `hbmMask` when `hbmColor` is null).
+unsafe fn fallback_from_icon_info(ii: &ICONINFO) -> CursorImage {
+    let dims = bitmap_dims(ii.hbmColor).or_else(|| {
+        bitmap_dims(ii.hbmMask).map(|(w, h)| (w, (h / 2).max(1)))
+    });
+    match dims {
         Some((w, h)) => {
             dlog!("cursor: fallback vector arrow sized to {w}x{h}");
             CursorImage::vector_arrow(w, h)
@@ -288,18 +372,25 @@ unsafe fn fallback_for_cursor(hcursor: HCURSOR) -> CursorImage {
     }
 }
 
-/// Query a cursor's bitmap dimensions via `GetIconInfo`, freeing the icon
-/// bitmaps Windows hands back.
-unsafe fn icon_dims_and_cleanup(hcursor: HCURSOR) -> Option<(u32, u32)> {
-    let mut ii: ICONINFO = zeroed();
-    if GetIconInfo(hcursor, &mut ii) == 0 {
-        return None;
+struct ScreenDc(HDC);
+
+impl ScreenDc {
+    unsafe fn acquire() -> io::Result<Self> {
+        let hdc = GetDC(null_mut());
+        if hdc.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(hdc))
+        }
     }
-    let _guard = IconBitmaps {
-        color: ii.hbmColor,
-        mask: ii.hbmMask,
-    };
-    bitmap_dims(ii.hbmColor)
+}
+
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseDC(null_mut(), self.0);
+        }
+    }
 }
 
 struct IconBitmaps {
@@ -342,6 +433,7 @@ unsafe fn bitmap_dims(hbm: HBITMAP) -> Option<(u32, u32)> {
 /// Convert a cursor's `hbmColor` / `hbmMask` pair into premultiplied BGRA.
 /// Returns `None` for monochrome cursors and any format we cannot read
 /// safely; the caller then uses the vector arrow fallback.
+#[cfg(test)]
 unsafe fn snapshot_cursor(hcursor: HCURSOR) -> Option<CursorImage> {
     let mut ii: ICONINFO = zeroed();
     if GetIconInfo(hcursor, &mut ii) == 0 {
@@ -391,17 +483,14 @@ unsafe fn snapshot_icon_info(ii: &ICONINFO) -> Option<CursorImage> {
     }
     let (w, h) = (w as u32, h as u32);
 
-    let hdc = GetDC(null_mut());
-    if hdc.is_null() {
-        dlog!(
-            "cursor: GetDC(NULL) failed: {}",
-            io::Error::last_os_error()
-        );
-        return None;
-    }
-    let result = extract_cursor_pixels(hdc, ii, w, h, bpp);
-    ReleaseDC(null_mut(), hdc);
-    result
+    let hdc = match ScreenDc::acquire() {
+        Ok(dc) => dc,
+        Err(err) => {
+            dlog!("cursor: GetDC(NULL) failed: {err}");
+            return None;
+        }
+    };
+    extract_cursor_pixels(hdc.0, ii, w, h, bpp)
 }
 
 /// True when the color bitmap carries a usable alpha channel. Windows treats
@@ -513,12 +602,27 @@ unsafe fn extract_cursor_pixels(
     image
 }
 
+/// `BITMAPINFO` with space for the 2-entry palette Windows writes when
+/// calling `GetDIBits` on a 1bpp monochrome bitmap (prevents stack overflow).
+#[repr(C)]
+struct BitmapInfo1bpp {
+    header: BITMAPINFOHEADER,
+    colors: [RGBQUAD; 2],
+}
+
+fn dib_info_1bpp(w: u32, h: u32) -> BitmapInfo1bpp {
+    BitmapInfo1bpp {
+        header: dib_info(w, h, 1).bmiHeader,
+        colors: unsafe { zeroed() },
+    }
+}
+
 /// Read a 1bpp monochrome AND mask as one `true` (transparent) flag per pixel.
 unsafe fn read_and_mask(hdc: HDC, hbm_mask: HBITMAP, w: u32, h: u32) -> Option<Vec<bool>> {
     if hbm_mask.is_null() {
         return None;
     }
-    let mut bmi = dib_info(w, h, 1);
+    let mut bmi = dib_info_1bpp(w, h);
     let stride = (((w + 31) / 32) * 4) as usize;
     let mut buf = vec![0u8; stride * h as usize];
     let lines = GetDIBits(
@@ -527,7 +631,7 @@ unsafe fn read_and_mask(hdc: HDC, hbm_mask: HBITMAP, w: u32, h: u32) -> Option<V
         0,
         h,
         buf.as_mut_ptr() as *mut c_void,
-        &mut bmi,
+        &mut bmi as *mut BitmapInfo1bpp as *mut BITMAPINFO,
         DIB_RGB_COLORS,
     );
     if lines != h as i32 {
@@ -600,18 +704,33 @@ fn pack(a: f32, r: f32, g: f32, b: f32) -> u32 {
     (c(a) << 24) | (c(r) << 16) | (c(g) << 8) | c(b)
 }
 
-/// Bilinear resample of premultiplied pixels (used to enlarge a system
-/// cursor bitmap). Works on premultiplied data because interpolation of
-/// premultiplied channels is the correct way to blend alpha.
-fn resize_bilinear(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
-    let dst_len = (dw * dh) as usize;
-    let mut out = vec![0u32; dst_len];
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
-        return out;
+/// Bilinear resample of premultiplied pixels directly into `dst` (with row
+/// stride `dst_stride` >= `dw`). Zero heap allocations per frame.
+fn resize_bilinear_into(
+    src: &[u32],
+    sw: u32,
+    sh: u32,
+    dst: &mut [u32],
+    dst_stride: u32,
+    dw: u32,
+    dh: u32,
+) {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || dst_stride < dw {
+        return;
     }
-    if sw == dw && sh == dh && src.len() >= dst_len {
-        out.copy_from_slice(&src[..dst_len]);
-        return out;
+    let dst_stride_usize = dst_stride as usize;
+    let dw_usize = dw as usize;
+    let dh_usize = dh as usize;
+    if dst.len() < (dh_usize - 1) * dst_stride_usize + dw_usize {
+        return;
+    }
+    if sw == dw && sh == dh && src.len() >= dw_usize * dh_usize {
+        for y in 0..dh_usize {
+            let s_off = y * dw_usize;
+            let d_off = y * dst_stride_usize;
+            dst[d_off..d_off + dw_usize].copy_from_slice(&src[s_off..s_off + dw_usize]);
+        }
+        return;
     }
 
     let x_ratio = sw as f32 / dw as f32;
@@ -624,6 +743,7 @@ fn resize_bilinear(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> 
         let y0 = fy.floor() as u32;
         let y1 = (y0 + 1).min(sh - 1);
         let wy = fy - y0 as f32;
+        let row_off = y as usize * dst_stride_usize;
         for x in 0..dw {
             let fx = ((x as f32 + 0.5) * x_ratio - 0.5).clamp(0.0, max_x);
             let x0 = fx.floor() as u32;
@@ -644,23 +764,46 @@ fn resize_bilinear(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> 
             for k in 0..4 {
                 c[k] = p00[k] * w00 + p10[k] * w10 + p01[k] * w01 + p11[k] * w11;
             }
-            out[(y * dw + x) as usize] = pack(c[0], c[1], c[2], c[3]);
+            dst[row_off + x as usize] = pack(c[0], c[1], c[2], c[3]);
         }
     }
+}
+
+/// Bilinear resample returning an owned buffer (used by pure tests).
+#[cfg(test)]
+fn resize_bilinear(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
+    let mut out = vec![0u32; (dw * dh) as usize];
+    resize_bilinear_into(src, sw, sh, &mut out, dw, dw, dh);
     out
 }
 
-/// Area-average (box) downscale of premultiplied pixels. Used to shrink the
-/// pre-rendered high-resolution vector arrow so thin outlines stay crisp.
-fn resize_area(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
-    let dst_len = (dw * dh) as usize;
-    let mut out = vec![0u32; dst_len];
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
-        return out;
+/// Area-average (box) downscale of premultiplied pixels directly into `dst`
+/// (with row stride `dst_stride` >= `dw`). Zero heap allocations per frame.
+fn resize_area_into(
+    src: &[u32],
+    sw: u32,
+    sh: u32,
+    dst: &mut [u32],
+    dst_stride: u32,
+    dw: u32,
+    dh: u32,
+) {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || dst_stride < dw {
+        return;
     }
-    if sw == dw && sh == dh && src.len() >= dst_len {
-        out.copy_from_slice(&src[..dst_len]);
-        return out;
+    let dst_stride_usize = dst_stride as usize;
+    let dw_usize = dw as usize;
+    let dh_usize = dh as usize;
+    if dst.len() < (dh_usize - 1) * dst_stride_usize + dw_usize {
+        return;
+    }
+    if sw == dw && sh == dh && src.len() >= dw_usize * dh_usize {
+        for y in 0..dh_usize {
+            let s_off = y * dw_usize;
+            let d_off = y * dst_stride_usize;
+            dst[d_off..d_off + dw_usize].copy_from_slice(&src[s_off..s_off + dw_usize]);
+        }
+        return;
     }
 
     let x_ratio = sw as f32 / dw as f32;
@@ -671,6 +814,7 @@ fn resize_area(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
         let sy1 = (y + 1) as f32 * y_ratio;
         let iy0 = sy0.floor() as u32;
         let iy1 = (sy1.ceil() as u32).min(sh);
+        let row_off = y as usize * dst_stride_usize;
         for x in 0..dw {
             let sx0 = x as f32 * x_ratio;
             let sx1 = (x + 1) as f32 * x_ratio;
@@ -698,9 +842,17 @@ fn resize_area(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
                 }
             }
             let inv = if wsum > 0.0 { 1.0 / wsum } else { 0.0 };
-            out[(y * dw + x) as usize] = pack(acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv);
+            dst[row_off + x as usize] =
+                pack(acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv);
         }
     }
+}
+
+/// Area-average downscale returning an owned buffer (used by pure tests).
+#[cfg(test)]
+fn resize_area(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
+    let mut out = vec![0u32; (dw * dh) as usize];
+    resize_area_into(src, sw, sh, &mut out, dw, dw, dh);
     out
 }
 
@@ -986,11 +1138,69 @@ fn monitor_and_dpi_at(pt: POINT) -> (HMONITOR, u32) {
     }
 }
 
+/// Query current process memory usage `(PrivateUsage, WorkingSetSize)` in bytes.
+pub fn process_memory_bytes() -> Option<(usize, usize)> {
+    unsafe {
+        let mut pmc: PROCESS_MEMORY_COUNTERS_EX = zeroed();
+        pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let ok = K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
+            size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        );
+        if ok != 0 {
+            Some((pmc.PrivateUsage, pmc.WorkingSetSize))
+        } else {
+            None
+        }
+    }
+}
+
+/// Pure helper: scale cursor base dimensions and hotspot when a monitor's
+/// effective DPI differs from the system DPI used to capture the bitmap.
+fn scaled_base_for_dpi(
+    base_w: u32,
+    base_h: u32,
+    hotspot_x: i32,
+    hotspot_y: i32,
+    system_dpi: u32,
+    monitor_dpi: u32,
+) -> (u32, u32, f32, f32) {
+    if system_dpi == 0 || monitor_dpi == 0 || system_dpi == monitor_dpi {
+        return (base_w.max(1), base_h.max(1), hotspot_x as f32, hotspot_y as f32);
+    }
+    let factor = monitor_dpi as f32 / system_dpi as f32;
+    let sw = ((base_w as f32 * factor).round() as u32).max(1);
+    let sh = ((base_h as f32 * factor).round() as u32).max(1);
+    (sw, sh, hotspot_x as f32 * factor, hotspot_y as f32 * factor)
+}
+
+/// Pure helper: compute layered-window top-left origin so the scaled hotspot
+/// stays pinned under `pt`, safe for negative multi-monitor coordinates.
+fn overlay_origin(
+    pt_x: i32,
+    pt_y: i32,
+    hotspot_x: f32,
+    hotspot_y: f32,
+    base_w: u32,
+    base_h: u32,
+    tw: u32,
+    th: u32,
+) -> (i32, i32) {
+    let hx = hotspot_x * (tw as f32 / base_w.max(1) as f32);
+    let hy = hotspot_y * (th as f32 / base_h.max(1) as f32);
+    (
+        pt_x.saturating_sub(hx.round() as i32),
+        pt_y.saturating_sub(hy.round() as i32),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Layered window + GDI resources
 // ---------------------------------------------------------------------------
 
 static OVERLAY_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+const HGDI_ERROR_VAL: HGDIOBJ = usize::MAX as HGDIOBJ;
 
 /// Owns the layered window and its single DIB section. Everything is freed
 /// in `Drop`, which runs as soon as the animation settles.
@@ -1011,22 +1221,22 @@ impl Overlay {
         let cap_h = cap_h.max(1);
         unsafe {
             let hinstance = GetModuleHandleW(null());
-            let class_name = wide("CursorPopOverlay");
+            let class_name = w!("CursorPopOverlay");
             if !OVERLAY_CLASS_REGISTERED.load(Ordering::Acquire) {
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(DefWindowProcW),
                     hInstance: hinstance,
-                    lpszClassName: class_name.as_ptr(),
+                    lpszClassName: class_name,
                     ..zeroed()
                 };
-                if RegisterClassW(&wc) == 0 {
-                    // ERROR_CLASS_ALREADY_EXISTS (1410) is harmless here.
+                if RegisterClassW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS {
+                    OVERLAY_CLASS_REGISTERED.store(true, Ordering::Release);
+                } else {
                     dlog!(
-                        "overlay: RegisterClassW: {}",
+                        "overlay: RegisterClassW failed: {}",
                         io::Error::last_os_error()
                     );
                 }
-                OVERLAY_CLASS_REGISTERED.store(true, Ordering::Release);
             }
 
             // Click-through, topmost, out of Alt-Tab/taskbar, never activated.
@@ -1035,11 +1245,11 @@ impl Overlay {
                 | WS_EX_TOPMOST
                 | WS_EX_TOOLWINDOW
                 | WS_EX_NOACTIVATE;
-            let title = wide("CursorPopOverlay");
+            let title = w!("CursorPopOverlay");
             let hwnd = CreateWindowExW(
                 ex_style,
-                class_name.as_ptr(),
-                title.as_ptr(),
+                class_name,
+                title,
                 WS_POPUP,
                 0,
                 0,
@@ -1072,11 +1282,22 @@ impl Overlay {
             if dib.is_null() || bits.is_null() {
                 let err = io::Error::last_os_error();
                 dlog!("overlay: CreateDIBSection({cap_w}x{cap_h}) failed: {err}");
+                if !dib.is_null() {
+                    DeleteObject(dib);
+                }
                 DeleteDC(mem_dc);
                 DestroyWindow(hwnd);
                 return Err(err);
             }
             let old_bmp = SelectObject(mem_dc, dib);
+            if old_bmp.is_null() || old_bmp == HGDI_ERROR_VAL {
+                let err = io::Error::last_os_error();
+                dlog!("overlay: SelectObject(DIB) failed: {err}");
+                DeleteObject(dib);
+                DeleteDC(mem_dc);
+                DestroyWindow(hwnd);
+                return Err(err);
+            }
 
             // Topmost + no activation. UpdateLayeredWindow positions it later.
             SetWindowPos(
@@ -1106,17 +1327,19 @@ impl Overlay {
         }
     }
 
-    /// Upload a `w` x `h` premultiplied frame positioned at screen `(dst_x,
-    /// dst_y)` (the window's top-left) and show it on the first call.
-    /// Failures (and the `GetLastError` code) are logged under `--debug`.
-    fn present(
+    /// Render directly into the DIB section via `fill(dst, stride)` (zero
+    /// per-frame heap allocation) and upload via `UpdateLayeredWindow`.
+    fn render_and_present<F>(
         &mut self,
-        pixels: &[u32],
         w: u32,
         h: u32,
         dst_x: i32,
         dst_y: i32,
-    ) -> io::Result<()> {
+        fill: F,
+    ) -> io::Result<()>
+    where
+        F: FnOnce(&mut [u32], u32),
+    {
         if w == 0 || h == 0 || w > self.cap_w || h > self.cap_h {
             dlog!(
                 "overlay: frame {w}x{h} exceeds DIB {}x{}",
@@ -1128,28 +1351,18 @@ impl Overlay {
                 "frame larger than DIB",
             ));
         }
-        if pixels.len() < (w * h) as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "frame pixel buffer too small",
-            ));
-        }
         unsafe {
-            // Row-by-row copy into the top-left `w` x `h` region of the DIB.
-            for y in 0..h as usize {
-                std::ptr::copy_nonoverlapping(
-                    pixels.as_ptr().add(y * w as usize),
-                    self.bits.add(y * self.cap_w as usize),
-                    w as usize,
-                );
-            }
+            let cap_len = (self.cap_w as usize) * (self.cap_h as usize);
+            let dst = std::slice::from_raw_parts_mut(self.bits, cap_len);
+            fill(dst, self.cap_w);
 
-            let screen_dc = GetDC(null_mut());
-            if screen_dc.is_null() {
-                let err = io::Error::last_os_error();
-                dlog!("overlay: GetDC(NULL) failed: {err}");
-                return Err(err);
-            }
+            let screen_dc = match ScreenDc::acquire() {
+                Ok(dc) => dc,
+                Err(err) => {
+                    dlog!("overlay: GetDC(NULL) failed: {err}");
+                    return Err(err);
+                }
+            };
             let pt_dst = POINT { x: dst_x, y: dst_y };
             let size = SIZE {
                 cx: w as i32,
@@ -1164,7 +1377,7 @@ impl Overlay {
             };
             let ok = UpdateLayeredWindow(
                 self.hwnd,
-                screen_dc,
+                screen_dc.0,
                 &pt_dst,
                 &size,
                 self.mem_dc,
@@ -1173,13 +1386,13 @@ impl Overlay {
                 &blend,
                 ULW_ALPHA,
             );
-            // Capture GetLastError before ReleaseDC can overwrite it.
+            // Capture GetLastError before ScreenDc drops and calls ReleaseDC.
             let failure = if ok == 0 {
                 Some(io::Error::last_os_error())
             } else {
                 None
             };
-            ReleaseDC(null_mut(), screen_dc);
+            drop(screen_dc);
 
             if let Some(err) = failure {
                 dlog!(
@@ -1190,8 +1403,6 @@ impl Overlay {
             }
 
             if !self.shown {
-                // ShowWindow's return is the PREVIOUS visibility state: 0
-                // here means "was hidden", which is the expected case.
                 let was_visible = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 self.shown = true;
                 dlog!(
@@ -1251,11 +1462,19 @@ struct Source {
     mode: ScaleMode,
 }
 
-/// Build the render source for `image` at `max_scale`. Returns the source and
-/// the overlay's maximum `(width, height)` in physical pixels.
-fn build_source(image: CursorImage, max_scale: f32) -> (Source, u32, u32) {
-    let (base_w, base_h) = image.base_size();
-    let (hs_x, hs_y) = image.hotspot();
+/// Build the render source for `image` at `max_scale` scaled for mixed-DPI
+/// monitors. Returns the source and the overlay's maximum `(width, height)` in
+/// physical pixels.
+fn build_source_dpi(
+    image: CursorImage,
+    max_scale: f32,
+    system_dpi: u32,
+    monitor_dpi: u32,
+) -> (Source, u32, u32) {
+    let (raw_w, raw_h) = image.base_size();
+    let (raw_hx, raw_hy) = image.hotspot();
+    let (base_w, base_h, hotspot_x, hotspot_y) =
+        scaled_base_for_dpi(raw_w, raw_h, raw_hx, raw_hy, system_dpi, monitor_dpi);
     let max_w = ((base_w as f32 * max_scale).ceil() as u32).max(1);
     let max_h = ((base_h as f32 * max_scale).ceil() as u32).max(1);
 
@@ -1271,24 +1490,60 @@ fn build_source(image: CursorImage, max_scale: f32) -> (Source, u32, u32) {
             px_h: height,
             base_w,
             base_h,
-            hotspot_x: hs_x as f32,
-            hotspot_y: hs_y as f32,
+            hotspot_x,
+            hotspot_y,
             mode: ScaleMode::UpscaleNative,
         },
         CursorImage::VectorArrow { .. } => Source {
-            // Render once at peak size (cached across pops); frames
-            // area-downscale from this supersampled buffer.
             pixels: cached_vector_arrow(max_w, max_h),
             px_w: max_w,
             px_h: max_h,
             base_w,
             base_h,
-            hotspot_x: hs_x as f32,
-            hotspot_y: hs_y as f32,
+            hotspot_x,
+            hotspot_y,
             mode: ScaleMode::DownscaleHiRes,
         },
     };
     (source, max_w, max_h)
+}
+
+#[cfg(test)]
+fn build_source(image: CursorImage, max_scale: f32) -> (Source, u32, u32) {
+    build_source_dpi(image, max_scale, 96, 96)
+}
+
+/// Reason `Animator::start` did not create an overlay.
+pub enum StartError {
+    /// Rejected by `arrow_only_pop` right before capture (already logged).
+    Filtered,
+    /// Win32 window/GDI error during startup.
+    Io(io::Error),
+}
+
+/// Pure decision for cursor/DPI/monitor changes observed during an active pop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransitionAction {
+    Keep,
+    AbortFiltered,
+    Rebase,
+}
+
+fn evaluate_transition(
+    arrow_only_pop: bool,
+    live_kind: CursorKind,
+    live_hcursor: usize,
+    captured_hcursor: usize,
+    mon_changed: bool,
+    dpi_changed: bool,
+) -> TransitionAction {
+    if !should_pop_cursor(arrow_only_pop, live_kind) {
+        return TransitionAction::AbortFiltered;
+    }
+    if mon_changed || dpi_changed || (captured_hcursor != 0 && live_hcursor != captured_hcursor) {
+        return TransitionAction::Rebase;
+    }
+    TransitionAction::Keep
 }
 
 fn cursor_pos() -> io::Result<POINT> {
@@ -1312,29 +1567,85 @@ pub struct Animator {
     /// Monitor + effective DPI the current source/overlay was built for.
     monitor: HMONITOR,
     dpi: u32,
+    system_dpi: u32,
+    arrow_only_pop: bool,
+    captured_hcursor: HCURSOR,
+    window_hwnd: HWND,
+    track_live_cursor: bool,
 }
 
 impl Animator {
-    /// Snapshot the current cursor and spin up the overlay for one
-    /// animation. Call [`Animator::step`] on a high-resolution schedule and
-    /// drop the animator when `step` returns `false`.
-    /// `now_ms` is only used for debug logging; timing uses `Instant`.
-    pub fn start(max_scale: f32, hold_ms: u32, now_ms: u64) -> io::Result<Self> {
-        dlog!("overlay: Animator::start max_scale={max_scale} hold_ms={hold_ms} now_ms={now_ms}");
-        let image = capture_cursor_image();
-        Self::with_image(image, max_scale, hold_ms)
+    /// Atomically observe/validate the active cursor, capture its bitmap, and
+    /// spin up the overlay for one animation. Rejects non-arrow cursors before
+    /// any overlay window or DIB is created when `arrow_only_pop` is `true`.
+    pub fn start(
+        max_scale: f32,
+        hold_ms: u32,
+        arrow_only_pop: bool,
+        now_ms: u64,
+    ) -> Result<Self, StartError> {
+        dlog!(
+            "overlay: Animator::start max_scale={max_scale} hold_ms={hold_ms} arrow_only_pop={arrow_only_pop} now_ms={now_ms}"
+        );
+        let obs = observe_active_cursor();
+        if !should_pop_cursor(arrow_only_pop, obs.kind) {
+            log_rejected_cursor("start", &obs);
+            return Err(StartError::Filtered);
+        }
+
+        let image = if !obs.raw_hcursor.is_null() {
+            unsafe { cursor_image_from_handle(obs.raw_hcursor) }
+        } else {
+            CursorImage::fallback_arrow()
+        };
+        let system_dpi = unsafe { GetDpiForSystem() };
+        let (pt, monitor, dpi, window_hwnd) = match cursor_pos() {
+            Ok(pt) => {
+                let (m, d) = monitor_and_dpi_at(pt);
+                let hwnd = unsafe { WindowFromPoint(pt) };
+                (Some(pt), m, d, hwnd)
+            }
+            Err(e) => {
+                dlog!("overlay: GetCursorPos at start failed: {e}");
+                (None, null_mut(), 0, null_mut())
+            }
+        };
+        let _ = pt;
+        Self::build_with(
+            image,
+            max_scale,
+            hold_ms,
+            system_dpi,
+            monitor,
+            dpi,
+            arrow_only_pop,
+            obs.raw_hcursor,
+            window_hwnd,
+            true,
+        )
+        .map_err(StartError::Io)
     }
 
-    /// Same as [`Animator::start`] but with an explicit image (testable
-    /// without reading the live system cursor).
-    pub fn with_image(image: CursorImage, max_scale: f32, hold_ms: u32) -> io::Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    fn build_with(
+        image: CursorImage,
+        max_scale: f32,
+        hold_ms: u32,
+        system_dpi: u32,
+        monitor: HMONITOR,
+        dpi: u32,
+        arrow_only_pop: bool,
+        captured_hcursor: HCURSOR,
+        window_hwnd: HWND,
+        track_live_cursor: bool,
+    ) -> io::Result<Self> {
         let max_scale = if max_scale.is_finite() {
-            max_scale.clamp(1.05, 8.0)
+            max_scale.clamp(1.0, 8.0)
         } else {
             3.5
         };
         let hold_ms = (hold_ms.min(5000)) as f32;
-        let (source, max_w, max_h) = build_source(image, max_scale);
+        let (source, max_w, max_h) = build_source_dpi(image, max_scale, system_dpi, dpi);
         let (base_w, base_h) = (source.base_w, source.base_h);
         let (hs_x, hs_y) = (source.hotspot_x, source.hotspot_y);
 
@@ -1346,16 +1657,11 @@ impl Animator {
             }
         };
 
-        let (monitor, dpi) = match cursor_pos() {
-            Ok(pt) => monitor_and_dpi_at(pt),
-            Err(e) => {
-                dlog!("overlay: GetCursorPos at start failed: {e}");
-                (null_mut(), 0)
-            }
-        };
         dlog!(
-            "overlay: animator ready base={base_w}x{base_h} max={max_w}x{max_h} hotspot=({hs_x},{hs_y}) scale={max_scale} hold_ms={hold_ms} monitor=0x{:X} dpi={dpi}",
-            monitor as usize
+            "overlay: animator ready base={base_w}x{base_h} max={max_w}x{max_h} hotspot=({hs_x},{hs_y}) scale={max_scale} hold_ms={hold_ms} monitor=0x{:X} dpi={dpi} sys_dpi={system_dpi} hCursor=0x{:X} hwnd=0x{:X}",
+            monitor as usize,
+            captured_hcursor as usize,
+            window_hwnd as usize
         );
         Ok(Self {
             overlay,
@@ -1366,19 +1672,33 @@ impl Animator {
             pacer: FramePacer::new(),
             monitor,
             dpi,
+            system_dpi,
+            arrow_only_pop,
+            captured_hcursor,
+            window_hwnd,
+            track_live_cursor,
         })
     }
 
     /// Advance the animation to the current high-resolution time. Returns
-    /// `false` when the cursor has fully settled back to 1.0x — the caller
-    /// should then drop the animator (freeing the window and all GDI handles).
+    /// `false` when the cursor has fully settled back to 1.0x or a live
+    /// cursor transition requires aborting immediately.
     pub fn step(&mut self) -> bool {
         let elapsed = self.started.elapsed().as_secs_f32() * 1000.0;
         let Some(scale) = scale_at(elapsed, self.max_scale, self.hold_ms) else {
             return false;
         };
-        if let Err(e) = self.render(scale) {
-            // Keep animating: a single dropped frame must not freeze the pop.
+        let pt = match cursor_pos() {
+            Ok(p) => p,
+            Err(e) => {
+                dlog!("overlay: GetCursorPos failed: {e}");
+                return true;
+            }
+        };
+        if self.track_live_cursor && !self.sync_live_cursor(pt) {
+            return false;
+        }
+        if let Err(e) = self.render_at(pt, scale) {
             dlog!("overlay: frame at {elapsed:.1} ms (scale {scale:.2}x) failed: {e}");
         }
         true
@@ -1390,62 +1710,87 @@ impl Animator {
         self.pacer.wait_next_frame();
     }
 
-    /// If the cursor crossed to another monitor or that monitor's DPI changed
-    /// mid-pop, re-snapshot the cursor at its new physical size and rebuild
-    /// the source/overlay. The animation clock is untouched, so the scale
-    /// continues smoothly from where it was.
-    fn rebase_if_monitor_changed(&mut self, pt: POINT) {
+    /// Re-validate cursor kind, `hCursor`, monitor, DPI, and HWND under the
+    /// cursor during an active pop. Returns `false` if the animation must
+    /// abort immediately (non-arrow transition or failed handle rebase).
+    fn sync_live_cursor(&mut self, pt: POINT) -> bool {
+        let obs = observe_active_cursor();
         let (hmon, dpi) = monitor_and_dpi_at(pt);
+        let hwnd = unsafe { WindowFromPoint(pt) };
         let mon_changed = !hmon.is_null() && !self.monitor.is_null() && hmon != self.monitor;
         let dpi_changed = dpi != 0 && self.dpi != 0 && dpi != self.dpi;
-        let old_dpi = self.dpi;
-        if !hmon.is_null() {
-            self.monitor = hmon;
-        }
-        if dpi != 0 {
-            self.dpi = dpi;
-        }
-        if !(mon_changed || dpi_changed) {
-            return;
-        }
-        let new_dpi = if dpi != 0 { dpi } else { old_dpi };
-        dlog!(
-            "anim: mid-animation {} change (dpi {old_dpi}->{new_dpi}) - rebasing cursor snapshot/overlay",
-            if mon_changed { "monitor/DPI" } else { "DPI" }
+        let action = evaluate_transition(
+            self.arrow_only_pop,
+            obs.kind,
+            obs.raw_hcursor as usize,
+            self.captured_hcursor as usize,
+            mon_changed,
+            dpi_changed,
         );
-
-        let image = capture_cursor_image();
-        let (new_source, max_w, max_h) = build_source(image, self.max_scale);
-        let (base_w, base_h) = (new_source.base_w, new_source.base_h);
-        if max_w != self.overlay.cap_w || max_h != self.overlay.cap_h {
-            match Overlay::new(max_w, max_h) {
-                Ok(o) => self.overlay = o,
-                Err(e) => {
-                    dlog!(
-                        "anim: rebase Overlay::new({max_w}x{max_h}) failed: {e} - keeping previous overlay/source"
-                    );
-                    return;
+        match action {
+            TransitionAction::AbortFiltered => {
+                log_rejected_cursor("active_transition", &obs);
+                false
+            }
+            TransitionAction::Keep => {
+                self.window_hwnd = hwnd;
+                if self.monitor.is_null() && !hmon.is_null() {
+                    self.monitor = hmon;
                 }
+                if self.dpi == 0 && dpi != 0 {
+                    self.dpi = dpi;
+                }
+                true
+            }
+            TransitionAction::Rebase => {
+                let new_dpi = if dpi != 0 { dpi } else { self.dpi };
+                let hcursor_changed = obs.raw_hcursor != self.captured_hcursor;
+                let hwnd_changed = hwnd != self.window_hwnd;
+                dlog!(
+                    "anim: mid-animation rebase (mon_changed={mon_changed} dpi={}->{new_dpi} hcursor_changed={hcursor_changed} hwnd_changed={hwnd_changed})",
+                    self.dpi
+                );
+                let image = if !obs.raw_hcursor.is_null() {
+                    unsafe { cursor_image_from_handle(obs.raw_hcursor) }
+                } else {
+                    CursorImage::fallback_arrow()
+                };
+                let (new_source, max_w, max_h) =
+                    build_source_dpi(image, self.max_scale, self.system_dpi, new_dpi);
+                let (base_w, base_h) = (new_source.base_w, new_source.base_h);
+                if max_w != self.overlay.cap_w || max_h != self.overlay.cap_h {
+                    match Overlay::new(max_w, max_h) {
+                        Ok(o) => self.overlay = o,
+                        Err(e) => {
+                            dlog!(
+                                "anim: rebase Overlay::new({max_w}x{max_h}) failed: {e}"
+                            );
+                            // Never show a stale cursor snapshot after hCursor changed.
+                            return !hcursor_changed;
+                        }
+                    }
+                }
+                if !hmon.is_null() {
+                    self.monitor = hmon;
+                }
+                if dpi != 0 {
+                    self.dpi = dpi;
+                }
+                self.captured_hcursor = obs.raw_hcursor;
+                self.window_hwnd = hwnd;
+                self.source = new_source;
+                dlog!(
+                    "anim: rebased overlay base={base_w}x{base_h} max={max_w}x{max_h} dpi={new_dpi} hCursor=0x{:X} at cursor ({},{})",
+                    self.captured_hcursor as usize,
+                    pt.x,
+                    pt.y
+                );
+                true
             }
         }
-        self.source = new_source;
-        dlog!(
-            "anim: rebased overlay base={base_w}x{base_h} max={max_w}x{max_h} dpi={new_dpi} at cursor ({},{})",
-            pt.x,
-            pt.y
-        );
     }
 
-    fn render(&mut self, scale: f32) -> io::Result<()> {
-        let pt = match cursor_pos() {
-            Ok(p) => p,
-            Err(e) => {
-                dlog!("overlay: GetCursorPos failed: {e}");
-                return Err(e);
-            }
-        };
-        self.rebase_if_monitor_changed(pt);
-
+    fn render_at(&mut self, pt: POINT, scale: f32) -> io::Result<()> {
         let s = &self.source;
         let tw = ((s.base_w as f32 * scale).round() as u32)
             .max(1)
@@ -1453,29 +1798,23 @@ impl Animator {
         let th = ((s.base_h as f32 * scale).round() as u32)
             .max(1)
             .min(self.overlay.cap_h);
-
-        let pixels = match s.mode {
-            ScaleMode::UpscaleNative => {
-                resize_bilinear(s.pixels.as_slice(), s.px_w, s.px_h, tw, th)
-            }
-            ScaleMode::DownscaleHiRes => {
-                resize_area(s.pixels.as_slice(), s.px_w, s.px_h, tw, th)
-            }
-        };
-
-        // Keep the visual hotspot under the real cursor position.
-        let hx = s.hotspot_x * (tw as f32 / s.base_w as f32);
-        let hy = s.hotspot_y * (th as f32 / s.base_h as f32);
-
-        let dst_x = pt.x - hx.round() as i32;
-        let dst_y = pt.y - hy.round() as i32;
-        self.overlay.present(&pixels, tw, th, dst_x, dst_y)
+        let (dst_x, dst_y) = overlay_origin(
+            pt.x,
+            pt.y,
+            s.hotspot_x,
+            s.hotspot_y,
+            s.base_w,
+            s.base_h,
+            tw,
+            th,
+        );
+        let src = s.pixels.as_slice();
+        let (sw, sh, mode) = (s.px_w, s.px_h, s.mode);
+        self.overlay.render_and_present(tw, th, dst_x, dst_y, |dst, stride| match mode {
+            ScaleMode::UpscaleNative => resize_bilinear_into(src, sw, sh, dst, stride, tw, th),
+            ScaleMode::DownscaleHiRes => resize_area_into(src, sw, sh, dst, stride, tw, th),
+        })
     }
-}
-
-/// UTF-16, NUL-terminated.
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(test)]
@@ -1538,9 +1877,16 @@ mod tests {
         assert_eq!(mask.len(), (w * h) as usize);
         let dc = CreateCompatibleDC(null_mut());
         assert!(!dc.is_null());
-        let bmi = dib_info(w, h, 1);
+        let bmi = dib_info_1bpp(w, h);
         let mut bits: *mut c_void = null_mut();
-        let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        let bmp = CreateDIBSection(
+            dc,
+            &bmi as *const BitmapInfo1bpp as *const BITMAPINFO,
+            DIB_RGB_COLORS,
+            &mut bits,
+            null_mut(),
+            0,
+        );
         assert!(!bmp.is_null() && !bits.is_null());
         let stride = (((w + 31) / 32) * 4) as usize;
         let buf = bits as *mut u8;
@@ -2344,6 +2690,135 @@ mod tests {
         };
         assert_eq!(bmp.base_size(), (4, 6));
         assert_eq!(bmp.hotspot(), (1, 2));
+    }
+
+    #[test]
+    fn rejects_hand_ibeam_wait_appstarting_resize_crosshair_custom_and_null_hidden() {
+        unsafe {
+            let arrow = LoadCursorW(null_mut(), IDC_ARROW);
+            let hand = LoadCursorW(null_mut(), IDC_HAND);
+            let ibeam = LoadCursorW(null_mut(), IDC_IBEAM);
+            let cases = [
+                (IDC_HAND, CursorKind::Hand, "hand"),
+                (IDC_IBEAM, CursorKind::IBeam, "ibeam"),
+                (IDC_WAIT, CursorKind::Other, "wait"),
+                (IDC_APPSTARTING, CursorKind::Other, "appstarting"),
+                (IDC_SIZEWE, CursorKind::Other, "resize"),
+                (IDC_SIZENS, CursorKind::Other, "resize"),
+                (IDC_SIZEALL, CursorKind::Other, "resize"),
+                (IDC_CROSS, CursorKind::Other, "crosshair"),
+                (IDC_NO, CursorKind::Other, "no"),
+                (IDC_HELP, CursorKind::Other, "help"),
+            ];
+            for (idc, expected_kind, expected_reason) in cases {
+                let h = LoadCursorW(null_mut(), idc);
+                assert!(!h.is_null());
+                let kind = classify_cursor_handle(h, arrow, hand, ibeam);
+                assert_eq!(kind, expected_kind);
+                assert_eq!(classify_non_arrow_reason(h, kind), expected_reason);
+                assert!(!should_pop_cursor(true, kind));
+            }
+
+            // Custom app cursor handle (not system IDC_ARROW).
+            let custom = custom_cursor(4, 4, (0, 0), &[0xFFFF_0000; 16], &[false; 16]);
+            let ck = classify_cursor_handle(custom.handle, arrow, hand, ibeam);
+            assert_eq!(ck, CursorKind::Other);
+            assert_eq!(classify_non_arrow_reason(custom.handle, ck), "custom_or_other");
+            assert!(!should_pop_cursor(true, ck));
+
+            // Null, hidden, and CURSOR_SUPPRESSED states must be rejected.
+            assert!(!is_cursor_visible(null_mut(), CURSOR_SHOWING));
+            assert!(!is_cursor_visible(arrow, 0));
+            assert!(!is_cursor_visible(arrow, CURSOR_SHOWING | CURSOR_SUPPRESSED));
+            assert!(is_cursor_visible(arrow, CURSOR_SHOWING));
+        }
+    }
+
+    #[test]
+    fn cursor_transitions_during_active_pop_abort_or_rebase_without_stale_reuse() {
+        // Active pop on arrow: steady frame keeps the snapshot.
+        assert_eq!(
+            evaluate_transition(true, CursorKind::Arrow, 0xA, 0xA, false, false),
+            TransitionAction::Keep
+        );
+        // Switching to hand, I-beam, or hidden/unavailable aborts immediately.
+        for kind in [
+            CursorKind::Hand,
+            CursorKind::IBeam,
+            CursorKind::Other,
+            CursorKind::Unavailable,
+        ] {
+            assert_eq!(
+                evaluate_transition(true, kind, 0xB, 0xA, false, false),
+                TransitionAction::AbortFiltered
+            );
+        }
+        // Arrow handle change, monitor crossing, or DPI hop forces rebase.
+        assert_eq!(
+            evaluate_transition(true, CursorKind::Arrow, 0xC, 0xA, false, false),
+            TransitionAction::Rebase
+        );
+        assert_eq!(
+            evaluate_transition(true, CursorKind::Arrow, 0xA, 0xA, true, false),
+            TransitionAction::Rebase
+        );
+        assert_eq!(
+            evaluate_transition(true, CursorKind::Arrow, 0xA, 0xA, false, true),
+            TransitionAction::Rebase
+        );
+        // Even with arrow_only_pop = false, switching to hand rebases (never stale arrow).
+        assert_eq!(
+            evaluate_transition(false, CursorKind::Hand, 0xB, 0xA, false, false),
+            TransitionAction::Rebase
+        );
+    }
+
+    #[test]
+    fn dpi_scaling_and_negative_multimonitor_origin() {
+        assert_eq!(scaled_base_for_dpi(32, 32, 2, 4, 96, 96), (32, 32, 2.0, 4.0));
+        assert_eq!(scaled_base_for_dpi(32, 32, 2, 4, 96, 144), (48, 48, 3.0, 6.0));
+        let (dw, dh, hx, hy) = scaled_base_for_dpi(48, 48, 3, 6, 144, 96);
+        assert_eq!((dw, dh), (32, 32));
+        assert!((hx - 2.0).abs() < 1e-4 && (hy - 4.0).abs() < 1e-4);
+        assert_eq!(scaled_base_for_dpi(32, 32, 1, 1, 0, 144), (32, 32, 1.0, 1.0));
+
+        // Negative secondary monitor coordinates (left + top).
+        assert_eq!(overlay_origin(-1920, -1080, 2.0, 4.0, 32, 32, 64, 64), (-1924, -1088));
+        // Extreme negative coordinates saturate instead of wrapping.
+        assert_eq!(overlay_origin(i32::MIN, i32::MIN, 5.0, 5.0, 10, 10, 40, 40), (i32::MIN, i32::MIN));
+    }
+
+    #[test]
+    fn memory_footprint_does_not_grow_across_repeated_pop_cycles() {
+        let src = vec![0xFF80_C0FFu32; 32 * 32];
+        let run_cycle = || {
+            let overlay = Overlay::new(112, 112).expect("overlay DIB creation");
+            unsafe {
+                let dst = std::slice::from_raw_parts_mut(
+                    overlay.bits,
+                    (overlay.cap_w * overlay.cap_h) as usize,
+                );
+                resize_bilinear_into(&src, 32, 32, dst, overlay.cap_w, 112, 112);
+            }
+            drop(overlay);
+        };
+
+        let before = process_memory_bytes().expect("K32GetProcessMemoryInfo");
+        run_cycle(); // warmup (OS/GDI pools)
+        let after_warmup = process_memory_bytes().expect("K32GetProcessMemoryInfo");
+        for _ in 0..20 {
+            run_cycle();
+        }
+        let after_20 = process_memory_bytes().expect("K32GetProcessMemoryInfo");
+        let growth = after_20.0.saturating_sub(after_warmup.0);
+        println!(
+            "[mem-bench] before=(priv={} ws={}) after_warmup=(priv={} ws={}) after_20=(priv={} ws={}) post_warmup_priv_growth={}B",
+            before.0, before.1, after_warmup.0, after_warmup.1, after_20.0, after_20.1, growth
+        );
+        assert!(
+            growth <= 256 * 1024,
+            "unexpected private memory growth after 20 overlay cycles: {growth} bytes"
+        );
     }
 }
 

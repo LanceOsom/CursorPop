@@ -31,9 +31,12 @@ use std::mem::zeroed;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
+use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
+};
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -115,9 +118,8 @@ impl Drop for InstanceGuard {
 }
 
 fn acquire_single_instance() -> Option<InstanceGuard> {
-    let name = wide("Local\\CursorPop.SingleInstance");
     unsafe {
-        let handle = CreateMutexW(null(), 0, name.as_ptr());
+        let handle = CreateMutexW(null(), 0, w!("Local\\CursorPop.SingleInstance"));
         if handle.is_null() {
             // Cannot tell either way; let the app run.
             dlog!(
@@ -166,17 +168,10 @@ fn run() {
         // A broken config must never stop the tray app or be overwritten;
         // run with in-memory defaults until the user fixes or reloads it.
         Err(e) => {
-            dlog!("config: load_or_create failed: {e} - file left untouched, trying read-only load");
-            match config::load(&cfg_path) {
-                Ok(c) => {
-                    dlog!("config: read-only load succeeded");
-                    c
-                }
-                Err(e2) => {
-                    dlog!("config: still unreadable ({e2}) - running with in-memory defaults");
-                    Config::default()
-                }
-            }
+            dlog!(
+                "config: load_or_create failed: {e} - file left untouched, running with in-memory defaults"
+            );
+            Config::default()
         }
     };
     log_config(&cfg);
@@ -223,10 +218,15 @@ fn run() {
         // Startup snapshot of what Windows reports for suppression.
         let report =
             suppressor.check(unsafe { GetTickCount64() }, &cfg.ignore_apps, cfg.suppress_games);
-        dlog!("suppress: startup {}", report.describe());
+        dlog!("suppress: startup {report}");
     }
 
+    // Release temporary startup pages once before settling into idle GetMessageW.
+    trim_working_set();
+    log_memory("startup");
+
     let sink_hwnd = sink.hwnd();
+    let tray_hwnd = tray.hwnd();
     let mut detector = ShakeDetector::new(&cfg.sensitivity);
     let mut animator: Option<overlay::Animator> = None;
     let mut last_anim_end_ms: u64 = 0;
@@ -236,7 +236,7 @@ fn run() {
     let mut last_shake_tag: Option<&'static str> = None;
     let mut last_suppress_sample_ms: u64 = 0;
     let mut last_suppress_log_ms: u64 = 0;
-    let mut last_suppress_desc: Option<String> = None;
+    let mut last_suppress_report: Option<suppress::SuppressReport> = None;
     let mut quit = false;
 
     unsafe {
@@ -248,13 +248,19 @@ fn run() {
             let was_idle = animator.is_none();
             loop {
                 let r = if animator.is_some() {
-                    PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE)
+                    let pr = PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE);
+                    if pr == 0 {
+                        break; // message queue drained while animating
+                    }
+                    pr
                 } else {
-                    GetMessageW(&mut msg, null_mut(), 0, 0)
+                    let gr = GetMessageW(&mut msg, null_mut(), 0, 0);
+                    if gr == 0 {
+                        quit = true; // WM_QUIT received at idle
+                        break;
+                    }
+                    gr
                 };
-                if r == 0 {
-                    break; // message queue drained while animating
-                }
                 if r < 0 {
                     dlog!("main: GetMessageW failed: {}", io::Error::last_os_error());
                     quit = true;
@@ -294,7 +300,7 @@ fn run() {
                             &mut suppressor,
                             &mut last_suppress_sample_ms,
                             &mut last_suppress_log_ms,
-                            &mut last_suppress_desc,
+                            &mut last_suppress_report,
                         );
                     }
 
@@ -331,49 +337,24 @@ fn run() {
                                 d.t_ms,
                                 now.saturating_sub(d.t_ms)
                             );
-                            if now.saturating_sub(last_anim_end_ms) < RETRIGGER_GUARD_MS {
-                                dlog!(
-                                    "shake: trigger ignored - inside {RETRIGGER_GUARD_MS} ms post-animation guard ({} ms since last finish)",
-                                    now.saturating_sub(last_anim_end_ms)
-                                );
-                                // Re-arm so the next valid burst is not
-                                // swallowed by a stale cooldown/consumed run.
-                                detector.reset_all();
-                                return;
-                            }
-                            // arrow_only_pop: skip link hands, text I-beams,
-                            // wait/appstarting, resize/crosshair and every
-                            // other non-arrow cursor without enlarging it.
-                            let kind = overlay::active_cursor_kind();
-                            if !overlay::should_pop_cursor(cfg.arrow_only_pop, kind) {
-                                dlog!(
-                                    "shake: trigger skipped - arrow_only_pop={} and active cursor is {:?}",
-                                    cfg.arrow_only_pop,
-                                    kind
-                                );
-                                detector.reset_all();
-                                return;
-                            }
-                            let report =
-                                suppressor.check(now, &cfg.ignore_apps, cfg.suppress_games);
-                            dlog!("suppress: {}", report.describe());
-                            if report.reason.is_some() {
-                                dlog!("shake: trigger SUPPRESSED by {:?}", report.reason);
-                                detector.reset_all();
-                                return;
-                            }
-                            if !start_pop(&cfg, now, &mut animator) {
-                                last_anim_end_ms = now;
-                                detector.reset_all();
-                            }
+                            handle_shake_trigger(
+                                &cfg,
+                                now,
+                                &mut suppressor,
+                                &mut detector,
+                                &mut animator,
+                                &mut last_anim_end_ms,
+                            );
                         });
                     } else {
                         // Animating or paused: discard deltas so the queue
                         // never grows and old motion cannot trigger later.
-                        raw_input::drain_into(|_| {});
+                        raw_input::clear();
                     }
                 } else {
                     // ---- Everything else (tray callbacks, menu, etc.) ----
+                    let is_tray_callback =
+                        msg.hwnd == tray_hwnd && msg.message == tray::TRAY_CALLBACK_MSG;
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
 
@@ -383,24 +364,39 @@ fn run() {
                         match cmd {
                             TrayCommand::TestPop => {
                                 let now = GetTickCount64();
-                                let kind = overlay::active_cursor_kind();
-                                dlog!(
-                                    "tray: Test Pop - triggering overlay immediately at the current cursor position (shake + suppression + arrow_only_pop filter bypassed; active cursor {:?})",
-                                    kind
-                                );
-                                if start_pop(&cfg, now, &mut animator) {
-                                    dlog!("tray: Test Pop started");
-                                } else {
-                                    dlog!("tray: Test Pop FAILED to start the overlay (see overlay error above)");
-                                    if animator.is_none() {
-                                        last_anim_end_ms = now;
+                                if debug::enabled() {
+                                    let obs = overlay::observe_active_cursor();
+                                    dlog!(
+                                        "tray: Test Pop - triggering overlay immediately at the current cursor position (shake + suppression + arrow_only_pop filter bypassed; active cursor {:?} reason={})",
+                                        obs.kind,
+                                        obs.reason
+                                    );
+                                }
+                                match overlay::Animator::start(cfg.max_scale, cfg.hold_ms, false, now)
+                                {
+                                    Ok(a) => {
+                                        animator = Some(a);
+                                        dlog!("tray: Test Pop started");
+                                    }
+                                    Err(overlay::StartError::Filtered) => {
+                                        // arrow_only_pop=false never filters.
+                                    }
+                                    Err(overlay::StartError::Io(e)) => {
+                                        dlog!(
+                                            "tray: Test Pop FAILED to start the overlay: {e}"
+                                        );
+                                        if animator.is_none() {
+                                            last_anim_end_ms = now;
+                                        }
                                     }
                                 }
                             }
                             TrayCommand::TogglePause => {
                                 cfg.enabled = !cfg.enabled;
+                                if !cfg.enabled {
+                                    animator = None;
+                                }
                                 tray.set_paused(!cfg.enabled);
-                                detector.reset_all();
                                 dlog!("tray: Pause/Resume -> enabled={}", cfg.enabled);
                             }
                             TrayCommand::OpenConfig => {
@@ -412,8 +408,12 @@ fn run() {
                                     dlog!("tray: Reload Config succeeded");
                                     log_config(&fresh);
                                     cfg = fresh;
+                                    if !cfg.enabled {
+                                        animator = None;
+                                    }
                                     detector = ShakeDetector::new(&cfg.sensitivity);
                                     suppressor.invalidate();
+                                    last_suppress_report = None;
                                     tray.set_paused(!cfg.enabled);
                                 }
                                 Err(e) => {
@@ -428,9 +428,10 @@ fn run() {
                             }
                         }
                     }
-                    if had_command {
-                        // Anything that queued while a menu was open is stale.
-                        detector.reset();
+                    if is_tray_callback || had_command {
+                        // Anything that queued around a tray click/menu is stale.
+                        raw_input::clear();
+                        detector.reset_all();
                     }
                 }
 
@@ -462,7 +463,10 @@ fn run() {
                     // Re-arm completely: clearing buckets plus any leftover
                     // detector cooldown lets a new wiggle shortly after the
                     // pop settles trigger instead of returning Cooldown.
+                    raw_input::clear();
                     detector.reset_all();
+                    trim_working_set();
+                    log_memory("post-settle");
                     dlog!(
                         "anim: animation settled - overlay destroyed and high-res pacer dropped (no timer at idle)"
                     );
@@ -482,25 +486,80 @@ fn run() {
     drop(sink);
 }
 
-/// Start (or restart) the pop animation. Timing is high-resolution `Instant`
-/// inside the animator and pacing is `DwmFlush` (or an `Instant` deadline)
-/// while it runs; there is no OS timer to arm or kill. On failure the fresh
-/// animator is dropped immediately, so no window or GDI object leaks.
-fn start_pop(cfg: &Config, now: u64, animator: &mut Option<overlay::Animator>) -> bool {
-    let a = match overlay::Animator::start(cfg.max_scale, cfg.hold_ms, now) {
-        Ok(a) => a,
-        Err(e) => {
-            dlog!("anim: Animator::start failed: {e}");
-            return false;
+/// Consolidated shake-trigger gatekeeper: retrigger guard, strict
+/// `arrow_only_pop` pre-check, cached suppression check, and atomic pop start.
+/// Every skip/failure path fully re-arms the detector via `reset_all()`.
+fn handle_shake_trigger(
+    cfg: &Config,
+    now: u64,
+    suppressor: &mut suppress::Suppressor,
+    detector: &mut ShakeDetector,
+    animator: &mut Option<overlay::Animator>,
+    last_anim_end_ms: &mut u64,
+) {
+    if now.saturating_sub(*last_anim_end_ms) < RETRIGGER_GUARD_MS {
+        dlog!(
+            "shake: trigger ignored - inside {RETRIGGER_GUARD_MS} ms post-animation guard ({} ms since last finish)",
+            now.saturating_sub(*last_anim_end_ms)
+        );
+        detector.reset_all();
+        return;
+    }
+
+    // Fast pre-check before running OS suppression probes: reject non-arrow
+    // cursors immediately without touching Toolhelp or creating an overlay.
+    let obs = overlay::observe_active_cursor();
+    if !overlay::should_pop_cursor(cfg.arrow_only_pop, obs.kind) {
+        overlay::log_rejected_cursor("trigger", &obs);
+        detector.reset_all();
+        return;
+    }
+
+    let report = suppressor.check(now, &cfg.ignore_apps, cfg.suppress_games);
+    dlog!("suppress: {report}");
+    if report.reason.is_some() {
+        dlog!("shake: trigger SUPPRESSED by {:?}", report.reason);
+        detector.reset_all();
+        return;
+    }
+
+    match overlay::Animator::start(cfg.max_scale, cfg.hold_ms, cfg.arrow_only_pop, now) {
+        Ok(a) => {
+            *animator = Some(a);
+            dlog!(
+                "anim: overlay started at t={now} (max_scale={}, hold_ms={}) - Instant timing, DwmFlush/Instant pacing",
+                cfg.max_scale,
+                cfg.hold_ms
+            );
         }
-    };
-    *animator = Some(a);
-    dlog!(
-        "anim: overlay started at t={now} (max_scale={}, hold_ms={}) - Instant timing, DwmFlush/Instant pacing",
-        cfg.max_scale,
-        cfg.hold_ms
-    );
-    true
+        Err(overlay::StartError::Filtered) => {
+            // Cursor transitioned to non-arrow between pre-check and start.
+            // Already logged; do not arm the post-animation guard.
+            detector.reset_all();
+        }
+        Err(overlay::StartError::Io(e)) => {
+            dlog!("anim: Animator::start failed: {e}");
+            *last_anim_end_ms = now;
+            detector.reset_all();
+        }
+    }
+}
+
+/// Hint Windows to trim idle resident pages after startup or animation settle.
+fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// `--debug` only: log process `PrivateUsage` and `WorkingSetSize` in bytes.
+fn log_memory(stage: &str) {
+    if !debug::enabled() {
+        return;
+    }
+    if let Some((priv_bytes, ws_bytes)) = overlay::process_memory_bytes() {
+        dlog!("mem: {stage} private={priv_bytes}B ws={ws_bytes}B");
+    }
 }
 
 /// `--debug` only: sample suppression state while the mouse is moving and
@@ -512,18 +571,17 @@ fn sample_suppression(
     suppressor: &mut suppress::Suppressor,
     last_sample_ms: &mut u64,
     last_log_ms: &mut u64,
-    last_desc: &mut Option<String>,
+    last_report: &mut Option<suppress::SuppressReport>,
 ) {
     if now.saturating_sub(*last_sample_ms) < SUPPRESS_SAMPLE_INTERVAL_MS {
         return;
     }
     *last_sample_ms = now;
     let report = suppressor.check(now, ignore_apps, suppress_games);
-    let desc = report.describe();
-    let changed = last_desc.as_deref() != Some(desc.as_str());
+    let changed = last_report.as_ref() != Some(report);
     if changed || now.saturating_sub(*last_log_ms) >= SUPPRESS_HEARTBEAT_MS {
-        dlog!("suppress: {}", desc);
-        *last_desc = Some(desc);
+        dlog!("suppress: {report}");
+        *last_report = Some(report.clone());
         *last_log_ms = now;
     }
 }
@@ -560,12 +618,11 @@ fn open_in_default_editor(path: &Path) {
     if !path.exists() {
         let _ = config::load_or_create(path);
     }
-    let verb = wide("open");
     let file = wide(&path.to_string_lossy());
     unsafe {
         let h = ShellExecuteW(
             null_mut(),
-            verb.as_ptr(),
+            w!("open"),
             file.as_ptr(),
             null(),
             null(),

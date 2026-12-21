@@ -86,26 +86,34 @@ A trigger is suppressed when any of these hold:
   **or**
 * the foreground executable name matches `ignore_apps` (case-insensitive;
   always), **or**
-* with `suppress_games = true` (the default): a running process matches
-  `ignore_apps`, the foreground window is borderless/fullscreen on its
-  monitor, or Game Mode is enabled (`HKCU\Software\Microsoft\GameBar`
-  `AutoGameModeEnabled`, read-only) together with a fullscreen foreground.
-  Game Mode enabled on an ordinary windowed desktop does **not** suppress.
+* with `suppress_games = true` (the default): the foreground window is
+  borderless/fullscreen on its monitor (standard maximized captioned windows
+  on taskbar-less secondary monitors are excluded), Game Mode is enabled
+  (`HKCU\Software\Microsoft\GameBar` `AutoGameModeEnabled`, read-only)
+  together with a fullscreen foreground, **or** when foreground executable
+  identity cannot be read (e.g. elevated/UIPI window) a running process
+  matches `ignore_apps` (after a PID-exact Toolhelp lookup fails to resolve
+  the foreground exe). Game Mode enabled on an ordinary windowed desktop
+  does **not** suppress, and a known non-ignored foreground window is not
+  falsely suppressed by a minimized background `ignore_apps` process.
 
 `QUNS_BUSY` is deliberately **not** blocked: Windows 10/11 report it during
 ordinary desktop/borderless-window use and with Focus Assist on, which was
 silently suppressing real shakes. **Fail closed:** a failed
 `SHQueryUserNotificationState` query (any `suppress_games` value), a failed
-Game Mode registry query, or a failed running-process snapshot suppresses the
-pop while `suppress_games = true`. `--debug` logs the observed state, HRESULT
-(on query failure), foreground executable, Game Mode/display/running match and
-the allow/suppress verdict. Decisions are cached in a short-TTL `Suppressor`
-(500 ms, keyed by `ignore_apps` + `suppress_games`, invalidated on Reload
-Config), so the OS is never polled per mouse event and idle CPU remains 0.0%.
-A suppressed trigger calls `detector.reset_all()` so the next valid shake is
-evaluated fresh. `suppress_games = false` disables the automatic game checks
-but keeps presentation-mode, foreground `ignore_apps` and fail-closed query
-handling.
+Game Mode registry query, or a failed running-process snapshot when
+foreground identity is unavailable suppresses the pop while
+`suppress_games = true`. Executable matching uses Unicode-aware
+case-folding (with an ASCII fast path and zero-allocation UTF-16 Toolhelp
+scanning). `--debug` logs the observed state, HRESULT (on query failure),
+foreground executable, Game Mode/display/running match and the allow/suppress
+verdict. Decisions are cached in a short-TTL `Suppressor` (500 ms, keyed by
+`foreground_hwnd` + `ignore_apps` + `suppress_games`, invalidated on Reload
+Config), so the OS is never polled per mouse event and idle CPU remains
+0.0%. A suppressed trigger calls `detector.reset_all()` so the next valid
+shake is evaluated fresh. `suppress_games = false` disables the automatic
+game checks but keeps presentation-mode, foreground `ignore_apps` and
+fail-closed query handling.
 
 ### Cursor filtering (`arrow_only_pop`)
 
@@ -121,12 +129,25 @@ active is treated as non-arrow:
 * `IDC_WAIT`, `IDC_APPSTARTING`, resize (`IDC_SIZEWE` / `IDC_SIZENS` /
   `IDC_SIZEALL`), `IDC_CROSS`, `IDC_NO`, `IDC_UPARROW`, custom app cursors or
   any other visible non-arrow handle → **Other** (skipped).
-* Hidden cursor / unreadable `GetCursorInfo` → **Unavailable** (skipped).
+* Hidden, null, or `CURSOR_SUPPRESSED` cursor / unreadable `GetCursorInfo` →
+  **Unavailable** (skipped).
 
-A skipped trigger is logged under `--debug`, does not start an animation,
-does not arm the post-animation guard, and does not reset the animation
-clock; it fully re-arms the detector (clears buffered motion and cooldown) so
-a following valid burst is evaluated fresh. Set `arrow_only_pop = false` to
+Cursor validity is checked in a single `GetCursorInfo` call both at trigger
+time and atomically inside `Animator::start` right before overlay creation
+(closing the TOCTOU window where a cursor changed to hand/I-beam between check
+and capture). During an active pop, every frame re-validates the live cursor
+kind, `hCursor`, monitor, effective DPI, and window under the cursor: a
+transition to a non-arrow cursor aborts immediately and drops the overlay,
+while an `hCursor` change, monitor crossing, or DPI hop forces a fresh
+snapshot (mixed-DPI base/hotspot scaling via `GetDpiForSystem` /
+`GetDpiForMonitor`) rather than reusing a prior snapshot. Every rejected
+cursor under `--debug` emits a single-line, zero-allocation log entry with
+its class, static reason (`hand`, `ibeam`, `wait`, `appstarting`, `resize`,
+`crosshair`, `no`, `uparrow`, `help`, `custom_or_other`, `hidden_or_null`),
+handle value, and flags. A skipped trigger does not start an animation, does
+not arm the post-animation guard, and does not reset the animation clock; it
+fully re-arms the detector (clears buffered motion and cooldown) so a
+following valid burst is evaluated fresh. Set `arrow_only_pop = false` to
 restore popping on every cursor kind.
 **Test Pop** deliberately bypasses this filter (as it bypasses shake,
 suppression, pause and the guard) so the overlay pipeline can always be
@@ -289,56 +310,74 @@ Release profile: `opt-level = "z"`, LTO, `panic = "abort"`, `strip = true`,
 
 ## Verification Status
 
-* `cargo test` — 87 passed, 0 failed, 0 ignored (config defaults +
-  generation/parsing/sanitizing + `suppress_games` default/toggle round-trip
-  + legacy `hold_ms = 450` → `100` migration
-  without rewriting old files + custom `hold_ms` preservation (v1/v2/v3/v4)
-  + v1→v2 threshold migration + v2 no-rewrite/custom preservation + v3/v4
-  `arrow_only_pop` round-trip in temp dirs, realistic 800/1600 DPI wiggles at
-  125/500/1000 Hz polling, trigger/non-trigger cases, slow warm-up → fast
-  burst at misaligned 10 ms bucket boundaries (800/1600 DPI), post-settle
-  re-arm inside the original cooldown, pure slow drift suppression,
-  alternation false-positive guard, rejection outcomes, suppression state
-  mapping incl. `QUNS_BUSY` allowed, short-TTL suppression cache
-  expiry/config-key/invalidation checks, `suppress_games` on/off toggling,
-  foreground/running case-insensitive `ignore_apps` matching, fail-closed
-  query/Game Mode/process error fallbacks and registry status mapping,
-  overlay math/critically damped spring
-  timeline/faster 360 ms default settle (110 ms shrink)/no-snap boundary/
-  zero-initial-velocity/no-tail checks,
-  `IDC_HAND` / `IDC_IBEAM` / `IDC_WAIT` / hidden-cursor filtering with
-  `arrow_only_pop` on and off, vector-arrow cache reuse, vector-arrow checks,
-  in-memory GDI custom alpha cursor extraction, legacy 24bpp/zero-alpha
-  AND-mask extraction, standard `IDC_ARROW` handle snapshot,
-  empty/unreadable cursor fallback, raw-input flag/header/queue checks, tray
-  menu id mapping, embedded icon header/32bpp/16-32-48-256 entry validation,
-  embedded-icon-first/clean-fallback selection, `.rc`/`resource.h`/Rust
-  `IDI_APP_ICON` id sync, debug-disabled no-op).
-* `cargo build --release` — succeeds with zero warnings; `cursorpop.exe`
-  is **581,632 bytes (568.0 KB / 0.55 MB)**, SHA-256
-  `AA231BC63BD8B282706B314FD58F136F7A3106E48C4E840D10BE869E3B57A053`.
-  Verified by loading the built exe as a datafile and inspecting `.rsrc`:
-  `RT_GROUP_ICON` id `1` with 8 entries and matching `RT_ICON` blobs for
-  16/32/48/256 px.
+* `cargo test` — **99 passed, 0 failed, 0 ignored** (config defaults +
+  generation/parsing/sanitizing + single-pass v1→v2→v3→v4 migration +
+  `suppress_games` toggle + UTF-8 BOM + 64 KiB cap + corrupt binary/NUL
+  handling + legacy `hold_ms = 450` → `100` migration without rewriting old
+  files + custom `hold_ms` preservation in temp dirs; realistic 800/1600 DPI
+  wiggles at 125/500/1000 Hz, slow warm-up → fast burst, post-settle re-arm,
+  non-finite/out-of-order timestamp overflow safety; suppression state
+  mapping incl. `QUNS_BUSY` allowed, 500 ms TTL + `foreground_hwnd` cache
+  invalidation, `suppress_games` toggling, Unicode case-folding + zero-alloc
+  UTF-16 matching, background `ignore_apps` non-suppression on known
+  non-ignored foreground, UIPI/unknown-foreground fail-closed fallback,
+  negative/multi-monitor/degenerate/maximized-captioned fullscreen checks;
+  locked 150 ms grow / 100 ms hold / 110 ms critically damped settle (360 ms
+  total, ζ = 1.0, ω = 7) with no-snap boundaries and zero-initial-velocity;
+  strict `arrow_only_pop` rejection of `IDC_HAND`, `IDC_IBEAM`, `IDC_WAIT`,
+  `IDC_APPSTARTING`, resize, `IDC_CROSS`, `IDC_NO`, `IDC_HELP`, custom
+  cursors, null/hidden/`CURSOR_SUPPRESSED`; mid-pop transition abort/rebase
+  without stale `hCursor` reuse; mixed-DPI scaling and negative-coordinate
+  origins; 1bpp `BitmapInfo1bpp` palette-safe AND-mask extraction;
+  in-memory GDI alpha/24bpp/zero-alpha/standard `IDC_ARROW` snapshots;
+  empty/unreadable fallbacks; vector-arrow cache reuse; raw-input flag,
+  header, bounded queue, and re-entrant `drain_into` push safety; tray menu
+  mapping, embedded icon validation, `.rc`/`resource.h`/Rust id sync;
+  debug-disabled no-op).
+* `cargo build --release` — succeeds with **zero warnings**; `cursorpop.exe`
+  is **584,704 bytes (571.0 KiB / 0.56 MB)**, SHA-256
+  `50127A911A9188B62EA737B09A947316938A4DC4074E9D981DE996485EB42C6A`,
+  `SizeOfImage = 618,496 bytes (604.0 KiB)` (`.text` 420,800 B, `.rdata`
+  70,312 B, `.data` 2,848 B, `.bss` 608 B, `.rsrc` 49,480 B).
+* Memory benchmark (`cargo test memory_footprint -- --nocapture`,
+  `K32GetProcessMemoryInfo` in the debug test-harness process):
+  * before: `PrivateUsage = 1,634,304 B (1.56 MiB)`, `WorkingSetSize = 8,695,808 B (8.29 MiB)`
+  * after 1 warmup cycle: `PrivateUsage = 1,679,360 B (1.60 MiB)`, `WorkingSetSize = 9,543,680 B (9.10 MiB)`
+  * after 20 overlay+DIB+render+destroy cycles: `PrivateUsage = 1,691,648 B (1.61 MiB)`, `WorkingSetSize = 9,572,352 B (9.13 MiB)`
+  * net post-warmup `PrivateUsage` growth: **12,288 B (12 KiB)**.
+  * Note: a strict sub-1 MB `PrivateUsage` target is *aspirational /
+    unachievable on Win32* due to mandatory OS/loader heap and DLL pages
+    (`ntdll`/`kernel32`/`user32`/`gdi32`/`shell32`/`dwmapi`). Startup and
+    post-settle `SetProcessWorkingSetSize(-1, -1)` trim idle resident pages.
 * `devkit.check()` and `devkit.audit()` results are recorded in the handoff
   for this change.
-* This suppression/tray pass did not launch the rebuilt exe (the agent
-  started no `cursorpop` process and wrote no live debug log); live game
-  suppression and icon appearance still need manual confirmation.
+* This pass did not launch the rebuilt exe (no `cursorpop` process was
+  started and no live debug log was written); live shake/pop, suppression,
+  multi-DPI, and tray icon checks still need manual confirmation.
 
 Not verified (the exe was deliberately not launched):
 
-* Live shake → pop on real hardware with the faster 100 ms hold / 110 ms
-  critically damped settle and `DwmFlush` pacing, mid-animation multi-monitor
-  or DPI-change rebase, `arrow_only_pop`
-  skipping a real `IDC_HAND`/`IDC_IBEAM` cursor (unit-tested with real
-  `LoadCursorW` handles only), **Test Pop** visibility on screen, tray menu
-  interaction, icon appearance in the notification area, suppression inside
-  Premiere Pro / VALORANT / exclusive fullscreen.
+* Live shake → pop on real hardware with the 150 ms / 100 ms / 110 ms
+  timeline and `DwmFlush` pacing, mid-animation multi-monitor or DPI-change
+  rebase, live `arrow_only_pop` rejecting real `IDC_HAND`/`IDC_IBEAM` cursors,
+  **Test Pop** visibility on screen, tray menu interaction, notification-area
+  icon appearance, suppression inside Premiere Pro / VALORANT / exclusive
+  fullscreen, and live `cursorpop.exe` Task Manager idle vs. post-pop RAM.
 * Actual contents of `%TEMP%\cursorpop-debug.log` from a real `--debug` run
   of this build.
-* Idle RAM (~1–2 MB expected: tiny image, raw-input + tray windows only)
-  and 0.0% idle CPU; both need Task Manager confirmation on a real run.
+
+## Accepted Windows Compositor / Overlay Limits
+
+* **Exclusive fullscreen games (DWM bypass):** When an application takes
+  exclusive Direct3D/Vulkan presentation ownership, DWM layered popup windows
+  cannot composite above it. Suppression already blocks pops during
+  `QUNS_RUNNING_D3D_FULL_SCREEN` / `QUNS_PRESENTATION_MODE` and configured
+  `ignore_apps`.
+* **App-owned custom arrow cursors:** With `arrow_only_pop = true`, only the
+  active system `IDC_ARROW` handle (including custom Windows cursor schemes)
+  is permitted. Applications that draw their own custom arrow via a private
+  `HCURSOR` are classified as `Other` (`custom_or_other`) and skipped; set
+  `arrow_only_pop = false` if you want those to pop.
 
 ## Known Edge Cases / TODOs in `overlay.rs`
 
