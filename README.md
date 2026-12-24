@@ -15,6 +15,10 @@ To enlarge an app’s own pointer, choose **Open config.toml** from the tray men
 set `arrow_only_pop = false`, save the file, then choose **Reload Config**.
 The demo uses this setting for the black and violet arrows in the test window.
 
+## Windows compatibility
+
+Windows 11 x64 testing is documented. On December 24, 2026, the maintainer reported successful operation of the portable CursorPop on one Windows 10 PC. The exact OS build and full feature matrix remain unverified. The portable release is x64; native ARM64, 32-bit, macOS and Linux/X11 builds are not provided. The planned Microsoft Store MSIX currently targets Windows 11 only.
+
 ## Start CursorPop when you sign in (optional)
 
 CursorPop's portable EXE does not enable auto-start by itself. To opt in:
