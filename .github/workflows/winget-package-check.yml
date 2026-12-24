@@ -63,6 +63,11 @@ jobs:
           if ($actual.Hash -cne $expectedHash) { throw 'Installed executable hash mismatch' }
           Write-Host "PASS: installed v1.0.0 bytes match the published hash."
           "CURSORPOP_EXE=$($exe.FullName)" >> $env:GITHUB_ENV
+          $linksRoot = Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Links'
+          $alias = @(Get-ChildItem -LiteralPath $linksRoot -Force | Where-Object Name -eq 'cursorpop.exe')
+          if ($alias.Count -ne 1) { throw "Expected one cursorpop.exe WinGet alias; found $($alias.Count)" }
+          $alias | Select-Object FullName,LinkType,Target | Format-List
+          Write-Host 'PASS: CursorPop command alias exists.'
 
       - name: Launch released executable and verify startup
         timeout-minutes: 2
@@ -122,8 +127,8 @@ jobs:
               if (!$_.WaitForExit(5000)) { throw 'CursorPop did not stop before uninstall' }
             }
           }
-          Write-Host "winget uninstall --id $id --exact --silent --disable-interactivity"
-          & winget uninstall --id $id --exact --silent --disable-interactivity
+          Write-Host "winget uninstall --id $id --exact --source winget --silent --disable-interactivity"
+          & winget uninstall --id $id --exact --source winget --silent --disable-interactivity
           $code = $LASTEXITCODE
           Write-Host "WinGet exit code: $code"
           if ($code -ne 0) { throw "WinGet uninstall failed with exit code $code" }
@@ -131,3 +136,7 @@ jobs:
           $remaining = @(if (Test-Path $packageRoot) { Get-ChildItem $packageRoot -Directory | Where-Object Name -Like "$id*" | ForEach-Object { Get-ChildItem $_.FullName -Filter cursorpop.exe -File -Recurse } })
           if ($remaining.Count -ne 0) { throw 'Uninstall did not remove the installed executable' }
           Write-Host 'PASS: WinGet uninstall removed the executable.'
+          $linksRoot = Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Links'
+          $aliases = @(if (Test-Path $linksRoot) { Get-ChildItem -LiteralPath $linksRoot -Force | Where-Object Name -eq 'cursorpop.exe' })
+          if ($aliases.Count -ne 0) { throw 'WinGet uninstall left the command alias behind' }
+          Write-Host 'PASS: WinGet uninstall removed the cursorpop command alias.'
