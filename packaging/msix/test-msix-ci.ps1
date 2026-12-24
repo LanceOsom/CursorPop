@@ -24,6 +24,8 @@ $log = Join-Path $env:TEMP 'cursorpop-debug.log'
 $cert = $null
 $proc = $null
 $pkg = $null
+$installedExe = $null
+$installedPackageFullName = $null
 if (Get-AppxPackage -Name $identityName) { throw 'Unexpected preexisting package on runner' }
 if (Get-Process -Name cursorpop -ErrorAction SilentlyContinue) { throw 'Unexpected preexisting CursorPop process' }
 if (Test-Path -LiteralPath $log) { throw 'Unexpected preexisting CursorPop debug log' }
@@ -58,6 +60,7 @@ try {
     $all = @(Get-AppxPackage -Name $identityName)
     if ($all.Count -ne 1) { throw "Expected exactly one installed package; found $($all.Count)" }
     $pkg = $all[0]
+    $installedPackageFullName = [string]$pkg.PackageFullName
     $pkg | Select-Object Name, PackageFullName, PackageFamilyName, Publisher, Architecture, Version, InstallLocation | Format-List
     if ($pkg.Name -cne $identityName -or $pkg.PackageFamilyName -cne $pfn -or $pkg.Publisher -cne $publisher -or $pkg.Version.ToString() -cne '1.0.0.0' -or $pkg.Architecture.ToString() -ine 'x64') {
         throw 'Installed package identity mismatch'
@@ -140,15 +143,21 @@ public static class CursorPopActivation {
 } finally {
     try {
         Stop-PackageProcess
-        if ($pkg) {
-            # WACK may launch an additional copy. Stop only this installed binary.
-            Get-Process -Name cursorpop -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq (Join-Path $pkg.InstallLocation 'cursorpop.exe') } | ForEach-Object { $_.Kill(); if (!$_.WaitForExit(5000)) { throw 'Packaged process did not stop' } }
+        if ($installedExe) {
+            # Keep the pre-WACK path: the package object can lose InstallLocation
+            # if the certification kit changes the package registration.
+            Get-Process -Name cursorpop -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $installedExe } | ForEach-Object { $_.Kill(); if (!$_.WaitForExit(5000)) { throw 'Packaged process did not stop' } }
         }
         $remaining = @(Get-AppxPackage -Name $identityName)
-        foreach ($registered in $remaining) { Remove-AppxPackage -Package $registered.PackageFullName -ErrorAction Stop }
+        foreach ($registered in $remaining) {
+            $registeredName = [string]$registered.PackageFullName
+            if (!$registeredName) { throw 'Registered MSIX has no full package name; cleanup cannot proceed.' }
+            if ($installedPackageFullName -and $registeredName -cne $installedPackageFullName) { throw 'Unexpected package found during cleanup' }
+            Remove-AppxPackage -Package $registeredName -ErrorAction Stop
+        }
         if (Get-AppxPackage -Name $identityName) { throw 'MSIX registration remains after uninstall' }
-        if ($pkg -and (Test-Path -LiteralPath (Join-Path $pkg.InstallLocation 'cursorpop.exe'))) { throw 'Packaged executable still exists after uninstall' }
-        if ($pkg) { Write-Host 'PASS: MSIX uninstalled and packaged executable/registration removed.' }
+        if ($installedExe -and (Test-Path -LiteralPath $installedExe)) { throw 'Packaged executable still exists after uninstall' }
+        if ($installedPackageFullName) { Write-Host 'PASS: after WACK and cleanup, installed MSIX executable and registration are absent.' }
     } finally {
         if ($cert) {
             $paths = @("Cert:\LocalMachine\TrustedPeople\$($cert.Thumbprint)","Cert:\CurrentUser\My\$($cert.Thumbprint)")
