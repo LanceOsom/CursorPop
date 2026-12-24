@@ -1,0 +1,87 @@
+name: CursorPop WinGet package validation
+
+on:
+  push:
+    branches:
+      - feat/mara-winget-validation
+
+permissions:
+  contents: read
+
+jobs:
+  validate-install-launch-uninstall:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Check out validation branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Validate and test release package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Invoke-Wg {
+            param([Parameter(ValueFromRemainingArguments=$true)][string[]]$Arguments)
+            Write-Host "winget $($Arguments -join ' ')"
+            & winget @Arguments
+            $code = $LASTEXITCODE
+            Write-Host "WinGet exit code: $code"
+            if ($code -ne 0) { throw "WinGet failed with exit code $code" }
+          }
+          $id = 'LanceOsom.CursorPop'
+          $expectedHash = 'ECD4D1A713631FF38251661B867E2BAB1768F6CC5BA039F082CB4B7F73D592DE'
+          $manifest = Join-Path $PWD 'manifests/l/LanceOsom/CursorPop/1.0.0'
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture | Format-List
+          Get-Command winget | Format-List Name,Source
+          Invoke-Wg --version
+          Invoke-Wg settings --enable LocalManifestFiles
+          Invoke-Wg validate --manifest $manifest
+          $installed = $false
+          $proc = $null
+          $oldAppData = $env:APPDATA
+          $isolated = Join-Path $env:RUNNER_TEMP 'cursorpop-smoke-appdata'
+          $log = Join-Path $env:TEMP 'cursorpop-debug.log'
+          try {
+            Invoke-Wg install --manifest $manifest --scope user --silent --disable-interactivity
+            $installed = $true
+            $packageRoot = Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Packages'
+            $candidateDirs = @(Get-ChildItem $packageRoot -Directory | Where-Object Name -Like "$id*")
+            $executables = @($candidateDirs | ForEach-Object { Get-ChildItem $_.FullName -Filter cursorpop.exe -File -Recurse })
+            if ($executables.Count -ne 1) { throw "Expected one installed cursorpop.exe; found $($executables.Count)" }
+            $exe = $executables[0]
+            $actual = Get-FileHash -Algorithm SHA256 $exe.FullName
+            $actual | Format-List
+            if ($actual.Hash -cne $expectedHash) { throw 'Installed executable hash mismatch' }
+            Write-Host "PASS: installed v1.0.0 bytes match the published hash."
+
+            New-Item -ItemType Directory -Path $isolated -Force | Out-Null
+            $env:APPDATA = $isolated
+            if (Test-Path $log) { throw 'Unexpected pre-existing diagnostic log on fresh runner' }
+            $proc = Start-Process -FilePath $exe.FullName -ArgumentList '--debug' -PassThru
+            for ($i = 0; $i -lt 15; $i++) {
+              Start-Sleep -Seconds 1
+              $proc.Refresh()
+              if ($proc.HasExited) { throw "CursorPop exited during startup: $($proc.ExitCode)" }
+              if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'main: startup complete' -SimpleMatch -Quiet)) { break }
+            }
+            if (!(Test-Path $log) -or !(Select-String -Path $log -Pattern 'main: startup complete' -SimpleMatch -Quiet)) {
+              throw 'CursorPop did not report completed raw input and tray startup within 15 seconds'
+            }
+            Write-Host 'PASS: actual released process stayed alive and logged startup complete.'
+            Write-Host 'Manual cursor shake/overlay, DPI, and Magnifier behavior are NOT verified by this smoke test.'
+          } finally {
+            if (Test-Path $log) { Get-Content -Path $log }
+            if ($proc) {
+              $proc.Refresh()
+              if (!$proc.HasExited) { Stop-Process -Id $proc.Id -Force; $proc.WaitForExit() }
+            }
+            $env:APPDATA = $oldAppData
+            if ($installed) {
+              Invoke-Wg uninstall --id $id --exact --silent --disable-interactivity
+              if ($exe -and (Test-Path $exe.FullName)) { throw 'Uninstall did not remove the installed executable' }
+              Write-Host 'PASS: WinGet uninstall removed the executable.'
+            }
+          }
