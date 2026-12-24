@@ -1,0 +1,72 @@
+name: CursorPop landing page preview check
+on:
+  push:
+    branches:
+      - feat/mara-landing-review-check
+permissions:
+  contents: read
+jobs:
+  browser-preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Install browser test dependency
+        run: |
+          python -m pip install playwright==1.58.0
+          python -m playwright install --with-deps chromium
+      - name: Verify page, render desktop and mobile reviews
+        run: |
+          mkdir -p preview
+          python - <<'PY'
+          import json, subprocess, pathlib, hashlib
+          from playwright.sync_api import sync_playwright
+          root=pathlib.Path.cwd()
+          source=root/'docs'/'index.html'
+          media=root/'assets'/'cursorpop.mp4'
+          expected='2fc306e031fd46a174c6a505d8e1e3a0227cd019'
+          actual=subprocess.check_output(['git','hash-object',str(media)],text=True).strip()
+          assert actual==expected,(actual,expected)
+          print('PASS: demo matches existing verified Git blob',actual)
+          with sync_playwright() as p:
+              browser=p.chromium.launch()
+              for width,height in [(1440,1000),(390,844),(320,720)]:
+                  page=browser.new_page(viewport={'width':width,'height':height},device_scale_factor=1,reduced_motion='reduce')
+                  # Use the exact repository demo if network delivery is unavailable in CI.
+                  page.route('**/assets/cursorpop.mp4',lambda route: route.fulfill(path=str(media),content_type='video/mp4'))
+                  page.route('**/assets/cursorpop.ico',lambda route: route.fulfill(path=str(root/'assets'/'cursorpop.ico'),content_type='image/x-icon'))
+                  page.goto(source.as_uri(),wait_until='domcontentloaded')
+                  assert page.title()=='CursorPop — Shake to Find Your Mouse Cursor on Windows'
+                  assert page.locator('h1').count()==1
+                  assert page.locator('a.primary').first.get_attribute('href')=='https://github.com/LanceOsom/CursorPop/releases/download/v1.0.0/cursorpop.exe'
+                  data=json.loads(page.locator('script[type="application/ld+json"]').inner_text())
+                  assert data['softwareVersion']=='1.0.0' and data['offers']['price']=='0'
+                  assert page.evaluate('document.documentElement.scrollWidth === innerWidth'), f'horizontal overflow at {width}'
+                  assert page.locator('video').get_attribute('muted') is not None
+                  faq=page.locator('summary').filter(has_text='Does it work on Windows 10?')
+                  faq.click()
+                  assert 'not yet been verified' in page.locator('details[open]').inner_text()
+                  faq.click()
+                  page.evaluate('window.scrollTo(0,0)')
+                  page.screenshot(path=str(root/'preview'/f'cursorpop-{width}.png'),full_page=True)
+                  print(f'PASS: {width}x{height} layout, download target, structured data, FAQ interaction')
+                  if width==1440:
+                      page.evaluate('async () => {const v=document.querySelector("video"); v.muted=true; await v.play();}')
+                      page.wait_for_function('document.querySelector("video").currentTime > 0.05',timeout=8000)
+                      assert abs(page.locator('video').evaluate('(v)=>v.duration')-12)<0.1
+                      assert page.locator('video').evaluate('(v)=>v.muted')
+                      page.locator('video').evaluate('(v)=>v.pause()')
+                      print('PASS: actual 12-second repository MP4 plays muted and pauses')
+                  page.close()
+              browser.close()
+          PY
+      - name: Upload review screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cursorpop-landing-preview
+          path: preview/
+          if-no-files-found: warn
+          retention-days: 7
