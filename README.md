@@ -15,6 +15,21 @@ To enlarge an app’s own pointer, choose **Open config.toml** from the tray men
 set `arrow_only_pop = false`, save the file, then choose **Reload Config**.
 The demo uses this setting for the black and violet arrows in the test window.
 
+## Start CursorPop when you sign in (optional)
+
+CursorPop's portable EXE does not enable auto-start by itself. To opt in:
+
+1. Download the official `cursorpop.exe`, verify its published checksum, and keep it in a permanent folder (for example, `%LOCALAPPDATA%\CursorPop`).
+2. Press **Win + R**, type `shell:startup`, and press **Enter**.
+3. In the Startup folder, right-click an empty area, choose **New > Shortcut**, and browse to your saved `cursorpop.exe`.
+4. Finish creating the shortcut. CursorPop will launch in your system tray the next time you sign in.
+
+To disable auto-start, open `shell:startup` again and delete **only the shortcut**, not the executable. Quit CursorPop from the tray if you want to stop it immediately. If you move the EXE, update the shortcut.
+
+For a Microsoft Store installation, when available, enable or disable **CursorPop** in **Windows Settings > Apps > Startup** (or Task Manager's Startup apps tab). The Store package is planned, not published yet; use the portable instructions above today.
+
+[Microsoft's Windows startup guide](https://support.microsoft.com/en-us/windows/experience/startup-boot/configure-startup-applications-in-windows).
+
 ## Guardrails
 
 * **No system cursor / registry mutation.** CursorPop never writes the
