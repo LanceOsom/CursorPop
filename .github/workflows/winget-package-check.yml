@@ -127,8 +127,15 @@ jobs:
               if (!$_.WaitForExit(5000)) { throw 'CursorPop did not stop before uninstall' }
             }
           }
-          Write-Host "winget uninstall --id $id --exact --source winget --silent --disable-interactivity"
-          & winget uninstall --id $id --exact --source winget --silent --disable-interactivity
+          # The package was installed from a local manifest, not the published catalog.
+          # Remove the unrelated Store source on this disposable runner so no Store
+          # agreement is required. This does not access or accept Store terms.
+          Write-Host "winget source remove --name msstore"
+          & winget source remove --name msstore
+          if ($LASTEXITCODE -ne 0) { throw "Failed to remove unrelated Store source: $LASTEXITCODE" }
+          $manifest = Join-Path $PWD 'manifests/l/LanceOsom/CursorPop/1.0.0'
+          Write-Host "winget uninstall --manifest $manifest --silent --disable-interactivity"
+          & winget uninstall --manifest $manifest --silent --disable-interactivity
           $code = $LASTEXITCODE
           Write-Host "WinGet exit code: $code"
           if ($code -ne 0) { throw "WinGet uninstall failed with exit code $code" }
