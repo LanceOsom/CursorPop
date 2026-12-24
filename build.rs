@@ -16,6 +16,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/cursorpop.ico");
     println!("cargo:rerun-if-changed=resources/cursorpop.rc");
     println!("cargo:rerun-if-changed=resources/resource.h");
+    println!("cargo:rerun-if-changed=resources/cursorpop.manifest");
 
     let manifest_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set"));

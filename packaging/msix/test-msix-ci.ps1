@@ -9,9 +9,11 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 $identityName = 'LanceOsom.CursorPop-ShaketoFindCursor'
 $publisher = 'CN=DC6408B8-6E55-4D91-9655-E697797980D1'
 $pfn = 'LanceOsom.CursorPop-ShaketoFindCursor_kc9h8xtxswwya'
-$expectedHash = 'ECD4D1A713631FF38251661B867E2BAB1768F6CC5BA039F082CB4B7F73D592DE'
 $out = (Resolve-Path -LiteralPath $OutputDirectory).Path
-$unsigned = Join-Path $out 'CursorPop_1.0.0.0_x64_unsigned.msix'
+$provenance = Get-Content -LiteralPath (Join-Path $out 'payload-provenance.txt') -Raw | ConvertFrom-StringData
+$expectedHash = $provenance.payloadSha256
+if ($expectedHash -cnotmatch '^[0-9A-F]{64}$' -or $provenance.sourceCommit -cne $env:GITHUB_SHA) { throw 'Payload provenance mismatch' }
+$unsigned = Join-Path $out 'CursorPop_1.0.1.0_x64_unsigned.msix'
 $originalPackageHash = (Get-FileHash -LiteralPath $unsigned -Algorithm SHA256).Hash
 $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
 $signTool = @(Get-ChildItem -LiteralPath $sdk -Directory | Where-Object Name -Match '^\d+\.\d+\.\d+\.\d+$' | Sort-Object { [version]$_.Name } -Descending | ForEach-Object { Join-Path $_.FullName 'x64\signtool.exe' } | Where-Object { Test-Path -LiteralPath $_ })[0]
@@ -62,7 +64,7 @@ try {
     $pkg = $all[0]
     $installedPackageFullName = [string]$pkg.PackageFullName
     $pkg | Select-Object Name, PackageFullName, PackageFamilyName, Publisher, Architecture, Version, InstallLocation | Format-List
-    if ($pkg.Name -cne $identityName -or $pkg.PackageFamilyName -cne $pfn -or $pkg.Publisher -cne $publisher -or $pkg.Version.ToString() -cne '1.0.0.0' -or $pkg.Architecture.ToString() -ine 'x64') {
+    if ($pkg.Name -cne $identityName -or $pkg.PackageFamilyName -cne $pfn -or $pkg.Publisher -cne $publisher -or $pkg.Version.ToString() -cne '1.0.1.0' -or $pkg.Architecture.ToString() -ine 'x64') {
         throw 'Installed package identity mismatch'
     }
     [xml]$installedManifest = Get-Content -LiteralPath (Join-Path $pkg.InstallLocation 'AppxManifest.xml') -Raw
@@ -76,7 +78,7 @@ try {
     $actual = (Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash
     Write-Host "Installed payload SHA256: $actual"
     if ($actual -cne $expectedHash) { throw 'Installed executable mismatch' }
-    Write-Host 'PASS: installed MSIX family, architecture, version and actual released EXE bytes match.'
+    Write-Host 'PASS: installed MSIX family, architecture, version and source-built EXE bytes match.'
 
     # Activate the actual installed app by its AppUserModelID; running the loose
     # exe from the build directory would not prove packaged activation.
@@ -122,6 +124,8 @@ public static class CursorPopActivation {
     }
     if (!$startupLog) { throw 'Packaged app did not report completed raw-input/tray startup within 20 seconds' }
     Get-Content -LiteralPath $startupLog.FullName
+    if (!(Select-String -LiteralPath $startupLog.FullName -Pattern 'main: DPI awareness = per-monitor-v2' -SimpleMatch -Quiet)) { throw 'Packaged runtime did not verify its active per-monitor-v2 context' }
+    Write-Host 'PASS: active packaged thread verified per-monitor-v2 via Windows DPI awareness context comparison.'
     Write-Host 'PASS: installed package activated by AUMID, stayed alive, and reported raw-input/tray startup.'
     Stop-PackageProcess
 

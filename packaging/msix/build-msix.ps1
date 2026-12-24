@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory=$true)][string]$OutputDirectory
+    [Parameter(Mandatory=$true)][string]$OutputDirectory,
+    [Parameter(Mandatory=$true)][string]$BuiltExecutable
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -14,10 +15,12 @@ New-Item -ItemType Directory -Path $assets -Force | Out-Null
 
 $identityName = 'LanceOsom.CursorPop-ShaketoFindCursor'
 $publisher = 'CN=DC6408B8-6E55-4D91-9655-E697797980D1'
-$version = '1.0.0.0'
+$version = '1.0.1.0'
 $pfn = 'LanceOsom.CursorPop-ShaketoFindCursor_kc9h8xtxswwya'
-$releaseUrl = 'https://github.com/LanceOsom/CursorPop/releases/download/v1.0.0/cursorpop.exe'
-$expectedHash = 'ECD4D1A713631FF38251661B867E2BAB1768F6CC5BA039F082CB4B7F73D592DE'
+$sourceExe = (Resolve-Path -LiteralPath $BuiltExecutable).Path
+$expectedHash = (Get-FileHash -LiteralPath $sourceExe -Algorithm SHA256).Hash
+$sourceCommit = (& git -C $repo rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or $sourceCommit -cnotmatch '^[0-9a-f]{40}$') { throw 'Unable to resolve source commit' }
 $exe = Join-Path $stage 'cursorpop.exe'
 $manifest = Join-Path $stage 'AppxManifest.xml'
 $icon = Join-Path $repo 'assets\cursorpop.ico'
@@ -42,17 +45,17 @@ function Find-SdkTool([string]$Name) {
 }
 
 Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, OSArchitecture | Format-List
-Write-Host "Release asset: $releaseUrl"
-Invoke-WebRequest -Uri $releaseUrl -OutFile $exe
+Write-Host "Source commit: $sourceCommit"
+Write-Host "Source-built x64 candidate: $sourceExe"
+Copy-Item -LiteralPath $sourceExe -Destination $exe
 Assert-Hash $exe $expectedHash
-if ((Get-Item -LiteralPath $exe).Length -ne 613888) { throw 'Released executable size mismatch' }
 # Verify the actual PE machine type, not a filename or an architecture label.
 $bytes = [IO.File]::ReadAllBytes($exe)
 $pe = [BitConverter]::ToInt32($bytes, 60)
 if ([BitConverter]::ToUInt16($bytes, 0) -ne 0x5A4D -or [BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes, $pe+4) -ne 0x8664) {
-    throw 'Expected the released AMD64 PE executable'
+    throw 'Expected the source-built AMD64 PE executable'
 }
-Write-Host 'PASS: exact published x64 executable bytes verified.'
+Write-Host 'PASS: source-built x64 executable bytes verified.'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'AppxManifest.xml') -Destination $manifest
 Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination $stage
 $iconBlob = (& git -C $repo hash-object -- $icon).Trim()
@@ -82,11 +85,21 @@ try {
 
 $makeappx = Find-SdkTool 'makeappx.exe'
 Write-Host "Windows SDK: $((Get-Item -LiteralPath $makeappx).VersionInfo.FileVersion)"
-$package = Join-Path $out 'CursorPop_1.0.0.0_x64_unsigned.msix'
+$package = Join-Path $out 'CursorPop_1.0.1.0_x64_unsigned.msix'
 Invoke-Native $makeappx @('pack','/d',$stage,'/p',$package,'/h','SHA256','/o')
 $unpacked = Join-Path $out 'unpacked'
 Invoke-Native $makeappx @('unpack','/p',$package,'/d',$unpacked,'/o')
-Assert-Hash (Join-Path $unpacked 'cursorpop.exe') $expectedHash
+$unpackedExe = Join-Path $unpacked 'cursorpop.exe'
+Assert-Hash $unpackedExe $expectedHash
+$mt = Find-SdkTool 'mt.exe'
+$embedded = Join-Path $out 'embedded.manifest'
+Invoke-Native $mt @("-inputresource:$unpackedExe;#1","-out:$embedded")
+[xml]$embeddedXml = Get-Content -LiteralPath $embedded -Raw
+$dpi = $embeddedXml.SelectSingleNode("//*[local-name()='dpiAwareness' and namespace-uri()='http://schemas.microsoft.com/SMI/2016/WindowsSettings']")
+$level = $embeddedXml.SelectSingleNode("//*[local-name()='requestedExecutionLevel']")
+if (!$dpi -or $dpi.InnerText -cne 'PerMonitorV2, system' -or !$level -or $level.GetAttribute('level') -cne 'asInvoker' -or $level.GetAttribute('uiAccess') -cne 'false') { throw 'Embedded executable DPI or privilege manifest mismatch' }
+Write-Host "PASS: actual packaged PE resource declares PerMonitorV2 with system fallback and asInvoker; no UI access elevation."
+"sourceCommit=$sourceCommit`npayloadSha256=$expectedHash" | Set-Content -LiteralPath (Join-Path $out 'payload-provenance.txt') -Encoding ascii
 [xml]$xml = Get-Content -LiteralPath (Join-Path $unpacked 'AppxManifest.xml') -Raw
 $ns = [Xml.XmlNamespaceManager]::new($xml.NameTable)
 $ns.AddNamespace('a','http://schemas.microsoft.com/appx/manifest/foundation/windows10')
@@ -109,7 +122,7 @@ foreach ($file in @('LICENSE','Assets\StoreLogo.png','Assets\Square150x150Logo.p
 }
 if (Test-Path -LiteralPath (Join-Path $unpacked 'AppxSignature.p7x')) { throw 'Unsigned upload artifact unexpectedly contains signature' }
 Write-Host "PASS: unpacked identity $identityName / $publisher / $version / x64; expected PFN $pfn; full trust only."
-Write-Host 'PASS: unsigned MSIX payload matches the released EXE and includes original artwork and MIT license.'
+Write-Host 'PASS: unsigned MSIX payload matches the source-built EXE and includes original artwork and MIT license.'
 $packageHash = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash
 Write-Host "Unsigned MSIX SHA256: $packageHash"
 "$packageHash  $([IO.Path]::GetFileName($package))" | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii

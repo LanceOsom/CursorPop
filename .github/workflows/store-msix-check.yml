@@ -17,14 +17,23 @@ jobs:
           persist-credentials: false
       - name: Build and verify unsigned MSIX with Windows SDK
         shell: pwsh
-        run: ./packaging/msix/build-msix.ps1 -OutputDirectory "$env:RUNNER_TEMP/cursorpop-msix"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+          Get-Command windres,gcc -ErrorAction Stop | Format-List Name,Source
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          cargo +stable-x86_64-pc-windows-gnu build --locked --release
+          ./packaging/msix/build-msix.ps1 -OutputDirectory "$env:RUNNER_TEMP/cursorpop-msix" -BuiltExecutable "target/release/cursorpop.exe"
       - name: Preserve unsigned Store package and checksum
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: CursorPop-Store-MSIX-unsigned
           path: |
-            ${{ runner.temp }}/cursorpop-msix/CursorPop_1.0.0.0_x64_unsigned.msix
+            ${{ runner.temp }}/cursorpop-msix/CursorPop_1.0.1.0_x64_unsigned.msix
             ${{ runner.temp }}/cursorpop-msix/SHA256SUMS.txt
+            ${{ runner.temp }}/cursorpop-msix/payload-provenance.txt
+            ${{ runner.temp }}/cursorpop-msix/embedded.manifest
           if-no-files-found: error
           retention-days: 7
       - name: Test-signed install, activation, WACK, uninstall
@@ -47,7 +56,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - name: Run unchanged Rust tests on Windows GNU
+      - name: Run Rust regression tests on Windows GNU
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
