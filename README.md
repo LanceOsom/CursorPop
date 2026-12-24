@@ -4,6 +4,17 @@ A negligible-resource Windows tray utility (pure Rust, `windows-sys`) that
 smoothly enlarges the mouse cursor when you shake it in place — the macOS
 "shake to locate" gesture — with automatic fullscreen-game suppression.
 
+## See it in action
+
+![White, black and violet arrows grow on a shake and shrink back to normal](assets/cursorpop.gif)
+
+[Watch the 12-second demo with sound (1080p60 MP4)](assets/cursorpop.mp4)
+
+**Using a custom arrow?** CursorPop follows your Windows arrow theme by default.
+To enlarge an app’s own pointer, choose **Open config.toml** from the tray menu,
+set `arrow_only_pop = false`, save the file, then choose **Reload Config**.
+The demo uses this setting for the black and violet arrows in the test window.
+
 ## Guardrails
 
 * **No system cursor / registry mutation.** CursorPop never writes the
