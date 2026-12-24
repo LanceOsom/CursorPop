@@ -1,0 +1,58 @@
+name: CursorPop Microsoft Store package validation
+on:
+  push:
+    branches:
+      - feat/mara-store-msix
+
+permissions:
+  contents: read
+
+jobs:
+  package-install-launch-wack:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Build and verify unsigned MSIX with Windows SDK
+        shell: pwsh
+        run: ./packaging/msix/build-msix.ps1 -OutputDirectory "$env:RUNNER_TEMP/cursorpop-msix"
+      - name: Preserve unsigned Store package and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: CursorPop-Store-MSIX-unsigned
+          path: |
+            ${{ runner.temp }}/cursorpop-msix/CursorPop_1.0.0.0_x64_unsigned.msix
+            ${{ runner.temp }}/cursorpop-msix/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+      - name: Test-signed install, activation, WACK, uninstall
+        shell: powershell
+        run: ./packaging/msix/test-msix-ci.ps1 -OutputDirectory "$env:RUNNER_TEMP/cursorpop-msix"
+      - name: Preserve WACK report if generated
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: CursorPop-WACK-report
+          path: |
+            ${{ runner.temp }}/cursorpop-msix/WACK.xml
+            ${{ runner.temp }}/cursorpop-msix/WACK.html
+          if-no-files-found: warn
+          retention-days: 7
+  source-regression-tests:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Run unchanged Rust tests on Windows GNU
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+          Get-Command windres,gcc -ErrorAction Stop | Format-List Name,Source
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          cargo +stable-x86_64-pc-windows-gnu test --locked
