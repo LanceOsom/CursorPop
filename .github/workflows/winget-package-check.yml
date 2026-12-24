@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 12
     steps:
       - name: Check out validation branch
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
 
@@ -37,6 +37,18 @@ jobs:
           Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture | Format-List
           Get-Command winget | Format-List Name,Source
           Invoke-Wg --version
+          $versionText = (& winget --version).Trim()
+          if ([version]($versionText.TrimStart('v').Split('-')[0]) -lt [version]'1.12.0') {
+            Write-Host "Runner WinGet $versionText is older than manifest schema v1.12.0; updating using Microsoft's supported module."
+            Install-Module -Name Microsoft.WinGet.Client -Repository PSGallery -Scope CurrentUser -Force -AllowClobber
+            Import-Module Microsoft.WinGet.Client
+            Repair-WinGetPackageManager -Latest -Force -Verbose
+            Invoke-Wg --version
+            $versionText = (& winget --version).Trim()
+            if ([version]($versionText.TrimStart('v').Split('-')[0]) -lt [version]'1.12.0') {
+              throw "WinGet still too old for the manifest schema: $versionText"
+            }
+          }
           Invoke-Wg settings --enable LocalManifestFiles
           Invoke-Wg validate --manifest $manifest
           $installed = $false
