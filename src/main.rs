@@ -43,7 +43,8 @@ use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
 };
 use windows_sys::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    AreDpiAwarenessContextsEqual, GetThreadDpiAwarenessContext, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -84,7 +85,8 @@ fn main() {
     // Must run before any window exists. Per-monitor DPI awareness keeps
     // GetCursorPos, the cursor bitmap size and the overlay window all in
     // the same physical pixels; without it the overlay would be offset on
-    // scaled displays. This is a per-process runtime setting only.
+    // scaled displays. The embedded manifest sets the default before startup;
+    // verify the effective thread context and retain older-build fallbacks.
     let dpi = enable_dpi_awareness();
     dlog!("main: DPI awareness = {dpi}");
 
@@ -102,12 +104,30 @@ fn main() {
 /// DPI awareness on older builds. Never touches the registry.
 fn enable_dpi_awareness() -> &'static str {
     unsafe {
-        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0 {
-            "per-monitor-v2"
-        } else if SetProcessDPIAware() != 0 {
+        // The process manifest already sets the default on supported Windows.
+        // Setting it again can fail with ERROR_ACCESS_DENIED even though the
+        // current thread is correctly per-monitor-v2 aware.
+        if AreDpiAwarenessContextsEqual(
+            GetThreadDpiAwarenessContext(),
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        ) != 0 {
+            return "per-monitor-v2";
+        }
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if AreDpiAwarenessContextsEqual(
+            GetThreadDpiAwarenessContext(),
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        ) != 0 {
+            return "per-monitor-v2";
+        }
+        let _ = SetProcessDPIAware();
+        if AreDpiAwarenessContextsEqual(
+            GetThreadDpiAwarenessContext(),
+            DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
+        ) != 0 {
             "system"
         } else {
-            "none (both calls failed)"
+            "unexpected DPI context"
         }
     }
 }
