@@ -133,9 +133,15 @@ jobs:
           Write-Host "winget source remove --name msstore"
           & winget source remove --name msstore
           if ($LASTEXITCODE -ne 0) { throw "Failed to remove unrelated Store source: $LASTEXITCODE" }
-          $manifest = Join-Path $PWD 'manifests/l/LanceOsom/CursorPop/1.0.0'
-          Write-Host "winget uninstall --manifest $manifest --silent --disable-interactivity"
-          & winget uninstall --manifest $manifest --silent --disable-interactivity
+          # Use the exact product code actually registered by the local portable installer.
+          $arpRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+          $registered = @(Get-ChildItem -LiteralPath $arpRoot | Where-Object { $_.PSChildName -eq "${id}__DefaultSource" })
+          if ($registered.Count -ne 1) { throw "Expected exactly one local portable uninstall registration; found $($registered.Count)" }
+          $arp = Get-ItemProperty -LiteralPath $registered[0].PSPath
+          $arp | Select-Object DisplayName,DisplayVersion,InstallLocation,UninstallString,PSChildName | Format-List
+          $productCode = $registered[0].PSChildName
+          Write-Host "winget uninstall --product-code $productCode --scope user --silent --disable-interactivity"
+          & winget uninstall --product-code $productCode --scope user --silent --disable-interactivity
           $code = $LASTEXITCODE
           Write-Host "WinGet exit code: $code"
           if ($code -ne 0) { throw "WinGet uninstall failed with exit code $code" }
@@ -147,3 +153,5 @@ jobs:
           $aliases = @(if (Test-Path $linksRoot) { Get-ChildItem -LiteralPath $linksRoot -Force | Where-Object Name -eq 'cursorpop.exe' })
           if ($aliases.Count -ne 0) { throw 'WinGet uninstall left the command alias behind' }
           Write-Host 'PASS: WinGet uninstall removed the cursorpop command alias.'
+          if (Test-Path (Join-Path $arpRoot $productCode)) { throw 'WinGet uninstall left the package registration behind' }
+          Write-Host 'PASS: WinGet uninstall removed the package registration.'
