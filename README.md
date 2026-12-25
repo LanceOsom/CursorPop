@@ -4,6 +4,12 @@ A negligible-resource Windows tray utility (pure Rust, `windows-sys`) that
 smoothly enlarges the mouse cursor when you shake it in place — the macOS
 "shake to locate" gesture — with automatic fullscreen-game suppression.
 
+## Try CursorPop
+
+[Download CursorPop v1.0.0 for Windows x64](https://github.com/LanceOsom/CursorPop/releases/tag/v1.0.0). The portable executable is about 600 KiB. Verify the published SHA-256 checksum in the release notes, then run it and shake your mouse. Right-click the tray icon for **Test Pop**, Pause/Resume, Reload Config or Quit.
+
+The portable executable is unsigned; Windows may display a SmartScreen warning. Review the release notes and remaining test limitations before deciding whether to run it. Feedback and reproducible bug reports are welcome via [Issues](https://github.com/LanceOsom/CursorPop/issues).
+
 ## See it in action
 
 ![White, black and violet arrows grow on a shake and shrink back to normal](assets/cursorpop.gif)
