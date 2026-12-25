@@ -6,22 +6,39 @@ smoothly enlarges the mouse cursor when you shake it in place — the macOS
 
 ## Try CursorPop
 
-**Lose your mouse pointer on a busy desktop? Shake the mouse to make it
-bigger, then watch it settle back to normal.** CursorPop is free and open
-source (MIT), runs from the Windows system tray, and automatically suppresses
-the effect in fullscreen games.
+[Download CursorPop v1.0.0 for Windows x64](https://github.com/LanceOsom/CursorPop/releases/tag/v1.0.0). The portable executable is about 600 KiB. Verify the published SHA-256 checksum in the release notes, then run it and shake your mouse. Right-click the tray icon for **Test Pop**, Pause/Resume, Reload Config or Quit.
 
-1. Open the [v1.0.0 release](https://github.com/LanceOsom/CursorPop/releases/tag/v1.0.0)
-   and locate `cursorpop.exe` (about 600 KiB).
-2. Verify the download against the SHA-256 checksum in the release notes.
-3. Run the utility, then shake your mouse to locate the pointer. Use the tray
-   menu to test the effect, pause it, or quit.
+The portable executable is unsigned; Windows may display a SmartScreen warning. Review the release notes and remaining test limitations before deciding whether to run it. Feedback and reproducible bug reports are welcome via [Issues](https://github.com/LanceOsom/CursorPop/issues).
 
-**Download note:** The executable is unsigned; Windows SmartScreen may show a
-warning. The release notes include the checksum and remaining untested edge
-cases. Review them before running the binary. The source is also available here.
+## See it in action
 
-Feedback and reproducible bug reports are welcome via [Issues](https://github.com/LanceOsom/CursorPop/issues).
+![White, black and violet arrows grow on a shake and shrink back to normal](assets/cursorpop.gif)
+
+[Watch the 12-second demo with sound (1080p60 MP4)](assets/cursorpop.mp4)
+
+**Using a custom arrow?** CursorPop follows your Windows arrow theme by default.
+To enlarge an app’s own pointer, choose **Open config.toml** from the tray menu,
+set `arrow_only_pop = false`, save the file, then choose **Reload Config**.
+The demo uses this setting for the black and violet arrows in the test window.
+
+## Windows compatibility
+
+Windows 11 x64 testing is documented. On December 24, 2026, the maintainer reported successful operation of the portable CursorPop on one Windows 10 PC. The exact OS build and full feature matrix remain unverified. The portable release is x64; native ARM64, 32-bit, macOS and Linux/X11 builds are not provided. The planned Microsoft Store MSIX currently targets Windows 11 only.
+
+## Start CursorPop when you sign in (optional)
+
+CursorPop's portable EXE does not enable auto-start by itself. To opt in:
+
+1. Download the official `cursorpop.exe`, verify its published checksum, and keep it in a permanent folder (for example, `%LOCALAPPDATA%\CursorPop`).
+2. Press **Win + R**, type `shell:startup`, and press **Enter**.
+3. In the Startup folder, right-click an empty area, choose **New > Shortcut**, and browse to your saved `cursorpop.exe`.
+4. Finish creating the shortcut. CursorPop will launch in your system tray the next time you sign in.
+
+To disable auto-start, open `shell:startup` again and delete **only the shortcut**, not the executable. Quit CursorPop from the tray if you want to stop it immediately. If you move the EXE, update the shortcut.
+
+For a Microsoft Store installation, when available, enable or disable **CursorPop** in **Windows Settings > Apps > Startup** (or Task Manager's Startup apps tab). The Store package is planned, not published yet; use the portable instructions above today.
+
+[Microsoft's Windows startup guide](https://support.microsoft.com/en-us/windows/experience/startup-boot/configure-startup-applications-in-windows).
 
 ## Guardrails
 

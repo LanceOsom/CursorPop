@@ -1,0 +1,157 @@
+name: CursorPop WinGet package validation
+
+on:
+  push:
+    branches:
+      - feat/mara-winget-validation
+
+permissions:
+  contents: read
+
+jobs:
+  validate-install-launch-uninstall:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Check out validation branch
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+
+      - name: Validate and install release package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Invoke-Wg {
+            param([Parameter(ValueFromRemainingArguments=$true)][string[]]$Arguments)
+            Write-Host "winget $($Arguments -join ' ')"
+            & winget @Arguments
+            $code = $LASTEXITCODE
+            Write-Host "WinGet exit code: $code"
+            if ($code -ne 0) { throw "WinGet failed with exit code $code" }
+          }
+          $id = 'LanceOsom.CursorPop'
+          $expectedHash = 'ECD4D1A713631FF38251661B867E2BAB1768F6CC5BA039F082CB4B7F73D592DE'
+          $manifest = Join-Path $PWD 'manifests/l/LanceOsom/CursorPop/1.0.0'
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture | Format-List
+          Get-Command winget | Format-List Name,Source
+          Invoke-Wg --version
+          $versionText = (& winget --version).Trim()
+          if ([version]($versionText.TrimStart('v').Split('-')[0]) -lt [version]'1.12.0') {
+            Write-Host "Runner WinGet $versionText is older than manifest schema v1.12.0; updating using Microsoft's supported module."
+            Install-Module -Name Microsoft.WinGet.Client -Repository PSGallery -Scope CurrentUser -Force -AllowClobber
+            Import-Module Microsoft.WinGet.Client
+            Repair-WinGetPackageManager -Latest -Force -Verbose
+            Invoke-Wg --version
+            $versionText = (& winget --version).Trim()
+            if ([version]($versionText.TrimStart('v').Split('-')[0]) -lt [version]'1.12.0') {
+              throw "WinGet still too old for the manifest schema: $versionText"
+            }
+          }
+          Invoke-Wg settings --enable LocalManifestFiles
+          Invoke-Wg validate --manifest $manifest
+          Invoke-Wg install --manifest $manifest --scope user --silent --disable-interactivity
+          "CURSORPOP_INSTALLED=true" >> $env:GITHUB_ENV
+          $packageRoot = Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Packages'
+          $candidateDirs = @(Get-ChildItem $packageRoot -Directory | Where-Object Name -Like "$id*")
+          $executables = @($candidateDirs | ForEach-Object { Get-ChildItem $_.FullName -Filter cursorpop.exe -File -Recurse })
+          if ($executables.Count -ne 1) { throw "Expected one installed cursorpop.exe; found $($executables.Count)" }
+          $exe = $executables[0]
+          $actual = Get-FileHash -Algorithm SHA256 $exe.FullName
+          $actual | Format-List
+          if ($actual.Hash -cne $expectedHash) { throw 'Installed executable hash mismatch' }
+          Write-Host "PASS: installed v1.0.0 bytes match the published hash."
+          "CURSORPOP_EXE=$($exe.FullName)" >> $env:GITHUB_ENV
+          $linksRoot = Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Links'
+          $alias = @(Get-ChildItem -LiteralPath $linksRoot -Force | Where-Object Name -eq 'cursorpop.exe')
+          if ($alias.Count -ne 1) { throw "Expected one cursorpop.exe WinGet alias; found $($alias.Count)" }
+          $alias | Select-Object FullName,LinkType,Target | Format-List
+          Write-Host 'PASS: CursorPop command alias exists.'
+
+      - name: Launch released executable and verify startup
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $proc = $null
+          $isolated = Join-Path $env:RUNNER_TEMP 'cursorpop-smoke-appdata'
+          $log = Join-Path $env:TEMP 'cursorpop-debug.log'
+          try {
+            New-Item -ItemType Directory -Path $isolated -Force | Out-Null
+            if (Test-Path $log) { throw 'Unexpected pre-existing diagnostic log on fresh runner' }
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $env:CURSORPOP_EXE
+            $psi.ArgumentList.Add('--debug')
+            $psi.UseShellExecute = $false
+            $psi.Environment['APPDATA'] = $isolated
+            Write-Host "Launching installed executable: $($psi.FileName)"
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            if (!$proc) { throw 'Process.Start returned no process' }
+            Write-Host "CursorPop launched with PID $($proc.Id)"
+            for ($i = 0; $i -lt 15; $i++) {
+              Start-Sleep -Seconds 1
+              $proc.Refresh()
+              if ($proc.HasExited) { throw "CursorPop exited during startup: $($proc.ExitCode)" }
+              if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'main: startup complete' -SimpleMatch -Quiet)) { break }
+            }
+            if (!(Test-Path $log) -or !(Select-String -Path $log -Pattern 'main: startup complete' -SimpleMatch -Quiet)) {
+              throw 'CursorPop did not report completed raw input and tray startup within 15 seconds'
+            }
+            Write-Host 'PASS: actual released process stayed alive and logged startup complete.'
+            Write-Host 'Manual cursor shake/overlay, DPI, and Magnifier behavior are NOT verified by this smoke test.'
+          } finally {
+            Write-Host 'Stopping smoke-test process and collecting debug log.'
+            if ($proc) {
+              $proc.Refresh()
+              if (!$proc.HasExited) {
+                $proc.Kill()
+                if (!$proc.WaitForExit(5000)) { throw 'Smoke-test process did not exit within five seconds' }
+              }
+              $proc.Dispose()
+            }
+            if (Test-Path $log) { Get-Content -Path $log }
+          }
+
+      - name: Uninstall and verify removal, including after launch failure
+        if: ${{ always() && env.CURSORPOP_INSTALLED == 'true' }}
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $id = 'LanceOsom.CursorPop'
+          if ($env:CURSORPOP_EXE) {
+            Get-Process -Name cursorpop -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:CURSORPOP_EXE } | ForEach-Object {
+              $_.Kill()
+              if (!$_.WaitForExit(5000)) { throw 'CursorPop did not stop before uninstall' }
+            }
+          }
+          # The package was installed from a local manifest, not the published catalog.
+          # Remove the unrelated Store source on this disposable runner so no Store
+          # agreement is required. This does not access or accept Store terms.
+          Write-Host "winget source remove --name msstore"
+          & winget source remove --name msstore
+          if ($LASTEXITCODE -ne 0) { throw "Failed to remove unrelated Store source: $LASTEXITCODE" }
+          # Use the exact product code actually registered by the local portable installer.
+          $arpRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+          $registered = @(Get-ChildItem -LiteralPath $arpRoot | Where-Object { $_.PSChildName -eq "${id}__DefaultSource" })
+          if ($registered.Count -ne 1) { throw "Expected exactly one local portable uninstall registration; found $($registered.Count)" }
+          $arp = Get-ItemProperty -LiteralPath $registered[0].PSPath
+          $arp | Select-Object DisplayName,DisplayVersion,InstallLocation,UninstallString,PSChildName | Format-List
+          $productCode = $registered[0].PSChildName
+          Write-Host "winget uninstall --product-code $productCode --scope user --silent --disable-interactivity"
+          & winget uninstall --product-code $productCode --scope user --silent --disable-interactivity
+          $code = $LASTEXITCODE
+          Write-Host "WinGet exit code: $code"
+          if ($code -ne 0) { throw "WinGet uninstall failed with exit code $code" }
+          $packageRoot = Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Packages'
+          $remaining = @(if (Test-Path $packageRoot) { Get-ChildItem $packageRoot -Directory | Where-Object Name -Like "$id*" | ForEach-Object { Get-ChildItem $_.FullName -Filter cursorpop.exe -File -Recurse } })
+          if ($remaining.Count -ne 0) { throw 'Uninstall did not remove the installed executable' }
+          Write-Host 'PASS: WinGet uninstall removed the executable.'
+          $linksRoot = Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Links'
+          $aliases = @(if (Test-Path $linksRoot) { Get-ChildItem -LiteralPath $linksRoot -Force | Where-Object Name -eq 'cursorpop.exe' })
+          if ($aliases.Count -ne 0) { throw 'WinGet uninstall left the command alias behind' }
+          Write-Host 'PASS: WinGet uninstall removed the cursorpop command alias.'
+          if (Test-Path (Join-Path $arpRoot $productCode)) { throw 'WinGet uninstall left the package registration behind' }
+          Write-Host 'PASS: WinGet uninstall removed the package registration.'

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Privacy Policy | CursorPop</title>
+<meta name="description" content="How CursorPop handles local mouse input, settings and optional diagnostics.">
+<link rel="canonical" href="https://lanceosom.github.io/CursorPop/privacy.html">
+<style>
+:root{color-scheme:light dark}body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;line-height:1.65;max-width:48rem;margin:3rem auto;padding:0 1.25rem}h1,h2{line-height:1.2}a{overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<p><a href="./">CursorPop home</a></p>
+<h1>CursorPop privacy policy</h1>
+<p>CursorPop is maintained by Lance Apigo (LanceOsom).</p>
+<h2>What the app does on your device</h2>
+<p>CursorPop is a Windows cursor utility. To detect a shake and enlarge the pointer, it processes mouse movement and cursor position and appearance locally. It reads foreground application executable names and relevant window and system state to avoid triggering in excluded applications and certain games or fullscreen situations. It can read the active system cursor file to render the cursor more accurately. The app does not register keyboard input or record screenshots or screen content.</p>
+<h2>Settings and diagnostics</h2>
+<p>CursorPop stores a configuration file, normally <code>%APPDATA%\CursorPop\config.toml</code>, containing preferences such as animation sensitivity and excluded application names. Windows may redirect packaged-app storage. The app does not require an account or personal information to operate.</p>
+<p>Diagnostic logging is off unless you start CursorPop with <code>--debug</code>. When enabled, the app writes a local trace to <code>%TEMP%\cursorpop-debug.log</code> (or the corresponding packaged-app location). That trace may contain mouse movement deltas and timestamps, cursor position or appearance details, foreground executable names, application settings, configuration paths that may identify your Windows user, and technical error information. Running with debug starts a new log. You may stop the app and delete its configuration and debug files. Review or redact the log before sharing it for troubleshooting.</p>
+<h2>Data transmission</h2>
+<p>CursorPop itself does not transmit your mouse activity, application names, settings or debug logs to the developer or a server. It has no in-app analytics, advertising, account sign-in, automatic telemetry upload or network service. If you choose to open the configuration file in another program, that program's handling of the file is separate from CursorPop.</p>
+<h2>Distribution, website and support</h2>
+<p>Downloads, the project website, and voluntary support or feedback may be provided through third-party services, such as GitHub, Microsoft Store and Buy Me a Coffee. Those providers may process information according to their own privacy policies. CursorPop does not send its local activity data to these services. Information you voluntarily share on a public GitHub issue may be publicly visible; do not post personal or sensitive data.</p>
+<h2>Contact</h2>
+<p>For privacy questions, contact the maintainer through the <a href="https://github.com/LanceOsom/CursorPop/issues">CursorPop GitHub issue tracker</a>. Please keep your private information out of public issues.</p>
+<p>The policy describes the current application. If its data handling changes, this page will be updated.</p>
+</main>
+</body>
+</html>

@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CursorPop — Shake to Find Your Mouse Cursor on Windows</title>
+  <meta name="description" content="CursorPop is a free, lightweight Windows tray utility inspired by macOS Shake to Locate. Shake your mouse to enlarge your pointer. Portable x64 download, free and open source.">
+  <meta name="theme-color" content="#f5f3fb">
+  <link rel="canonical" href="https://lanceosom.github.io/CursorPop/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="CursorPop — Shake to Find Your Mouse Cursor on Windows">
+  <meta property="og:description" content="Lost your mouse pointer? Give it a shake. A tiny, unobtrusive, free and open-source Windows utility.">
+  <meta property="og:url" content="https://lanceosom.github.io/CursorPop/">
+  <meta property="og:image" content="https://raw.githubusercontent.com/LanceOsom/CursorPop/f9556c152f4691f65f8e907055d9ab8706e2d30f/assets/cursorpop.gif">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="https://raw.githubusercontent.com/LanceOsom/CursorPop/f9556c152f4691f65f8e907055d9ab8706e2d30f/assets/cursorpop.ico" type="image/x-icon">
+  <script type="application/ld+json">
+  {"@context":"https://schema.org","@type":"SoftwareApplication","name":"CursorPop","description":"Free and open-source portable Windows utility that enlarges the mouse pointer when shaken.","operatingSystem":"Windows (x64)","applicationCategory":"UtilitiesApplication","softwareVersion":"1.0.0","url":"https://lanceosom.github.io/CursorPop/","downloadUrl":"https://github.com/LanceOsom/CursorPop/releases/download/v1.0.0/cursorpop.exe","softwareHelp":"https://github.com/LanceOsom/CursorPop/issues","license":"https://github.com/LanceOsom/CursorPop/blob/v1.0.0/LICENSE","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"author":{"@type":"Person","name":"Lance Apigo","url":"https://github.com/LanceOsom"}}
+  </script>
+  <style>
+    :root{color-scheme:light;--ink:#18162a;--muted:#56546c;--line:#e2dfec;--paper:#f7f6fb;--white:#fff;--violet:#5633d8;--violet-dark:#4323bc;--soft:#eee9ff;--radius:24px}
+    *,*::before,*::after{box-sizing:border-box}
+    html{scroll-behavior:smooth}
+    body{margin:0;background:var(--paper);color:var(--ink);font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6;text-rendering:optimizeLegibility}
+    a{color:var(--violet-dark);text-decoration-thickness:.08em;text-underline-offset:.2em}
+    a:focus-visible,summary:focus-visible,video:focus-visible{outline:3px solid var(--violet);outline-offset:5px;border-radius:4px}
+    .wrap{width:min(1120px,calc(100% - 48px));margin-inline:auto}
+    header{border-bottom:1px solid var(--line)}
+    nav{min-height:76px;display:flex;align-items:center;justify-content:space-between;gap:24px}
+    .brand{color:var(--ink);font-size:1.19rem;font-weight:790;text-decoration:none;letter-spacing:-.05em;display:inline-flex;gap:10px;align-items:center}
+    .mark{display:grid;place-items:center;flex:none;width:36px;height:36px;background:var(--violet);border-radius:11px;box-shadow:0 5px 20px #5633d82a}
+    .mark svg{width:23px;height:23px}
+    .navlinks{display:flex;align-items:center;gap:25px;font-size:.92rem;font-weight:650}
+    .navlinks a{color:var(--muted);text-decoration:none}
+    .navlinks a:hover{color:var(--violet)}
+    .hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:center;gap:56px;padding:76px 0 50px}
+    .eyebrow{margin:0 0 18px;display:inline-flex;align-items:center;gap:8px;color:var(--violet-dark);font-size:.78rem;font-weight:750;letter-spacing:.09em;text-transform:uppercase}
+    .dot{width:8px;height:8px;border-radius:50%;background:var(--violet);display:inline-block}
+    h1{font-size:clamp(2.65rem,5.15vw,4.65rem);line-height:1.03;letter-spacing:-.065em;margin:0;max-width:12em;font-weight:820}
+    .em{color:var(--violet)}
+    .lead{font-size:clamp(1rem,1.6vw,1.2rem);color:var(--muted);max-width:33em;margin:23px 0 28px}
+    .actions{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+    .btn{min-height:48px;padding:12px 19px;display:inline-flex;align-items:center;justify-content:center;gap:10px;border-radius:11px;font-size:.96rem;font-weight:720;text-decoration:none;border:1px solid transparent}
+    .primary{background:var(--violet);color:white;box-shadow:0 7px 24px #5633d835}
+    .primary:hover{background:var(--violet-dark)}
+    .secondary{background:white;border-color:var(--line);color:var(--ink)}
+    .secondary:hover{border-color:var(--violet);color:var(--violet)}
+    .small{font-size:.82rem;color:var(--muted);margin:14px 0 0}
+    .small a{white-space:nowrap}
+    figure{margin:0;min-width:0}
+    .demo{background:var(--white);padding:12px;border-radius:var(--radius);border:1px solid var(--line);box-shadow:0 24px 65px #25154912}
+    .demo-top{display:flex;justify-content:space-between;align-items:center;padding:5px 6px 12px;font-size:.79rem;color:var(--muted);font-weight:620;gap:12px}
+    .window-dots{display:flex;gap:5px}
+    .window-dots i{width:8px;height:8px;border-radius:50%;background:#d6d4e0}
+    .demo video{width:100%;height:auto;display:block;aspect-ratio:16/9;object-fit:contain;background:#e4e4ec;border-radius:13px}
+    .demo-bottom{padding:12px 6px 0;display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;color:var(--muted);font-size:.79rem}
+    .demo-bottom a{font-weight:700}
+    .proof{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border:1px solid var(--line);border-radius:18px;background:#fff;margin-bottom:76px;overflow:hidden}
+    .stat{padding:24px 26px;text-align:left}
+    .stat+.stat{border-left:1px solid var(--line)}
+    .stat strong{font-size:clamp(1.35rem,3vw,2.15rem);line-height:1.1;letter-spacing:-.04em;display:block}
+    .stat span{font-size:.84rem;color:var(--muted);display:block;margin-top:6px}
+    section{padding:0 0 70px;scroll-margin-top:24px}
+    .section-kicker{color:var(--violet-dark);text-transform:uppercase;letter-spacing:.1em;font-size:.76rem;font-weight:750;margin:0 0 8px}
+    h2{font-size:clamp(1.9rem,4vw,2.85rem);letter-spacing:-.045em;line-height:1.1;margin:0 0 18px;font-weight:780}
+    h3{font-size:1.14rem;line-height:1.3;letter-spacing:-.02em;margin:12px 0 8px}
+    .section-copy{color:var(--muted);max-width:60ch;margin:0 0 25px}
+    .cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+    .card{padding:25px;border:1px solid var(--line);border-radius:18px;background:var(--white)}
+    .card p{margin:0;color:var(--muted);font-size:.95rem}
+    .glyph{width:43px;height:43px;border-radius:12px;display:grid;place-items:center;background:var(--soft);color:var(--violet-dark)}
+    .glyph svg{width:23px;height:23px}
+    .install{display:grid;grid-template-columns:minmax(0,1.18fr) minmax(0,.82fr);gap:20px}
+    .panel{padding:28px;background:white;border:1px solid var(--line);border-radius:18px;min-width:0}
+    .steps{margin:0;padding:0;list-style:none;counter-reset:step}
+    .steps li{counter-increment:step;display:grid;grid-template-columns:34px 1fr;gap:12px;margin:0 0 19px}
+    .steps li:last-child{margin-bottom:0}
+    .steps li::before{content:counter(step);width:32px;height:32px;border-radius:10px;background:var(--soft);color:var(--violet-dark);font-weight:750;display:grid;place-items:center}
+    .steps strong{display:block;margin-bottom:3px}
+    .steps div{color:var(--muted)}
+    .steps div strong{color:var(--ink)}
+    .hash{display:block;white-space:normal;overflow-wrap:anywhere;background:#f4f3f8;border:1px solid var(--line);border-radius:9px;padding:12px;color:var(--ink);font-size:.76rem;margin:10px 0 18px}
+    .note{margin:0 0 14px;color:var(--muted);font-size:.9rem}
+    .status{padding:10px 12px;background:#f2efff;border-radius:10px;color:var(--violet-dark);font-size:.87rem;font-weight:650}
+    .faq{border:1px solid var(--line);border-radius:18px;background:white;overflow:hidden}
+    details{padding:0 22px;border-bottom:1px solid var(--line)}
+    details:last-child{border-bottom:0}
+    summary{cursor:pointer;padding:18px 0;font-weight:700}
+    details p{color:var(--muted);margin:0 0 18px;max-width:75ch}
+    .footcta{background:#201b37;border-radius:24px;color:white;padding:32px;display:flex;justify-content:space-between;align-items:center;gap:26px;margin-bottom:48px}
+    .footcta h2{font-size:1.95rem;margin:0 0 9px}
+    .footcta p{color:#d1cbdf;margin:0}
+    .footcta .secondary{white-space:nowrap}
+    footer{border-top:1px solid var(--line);padding:24px 0;color:var(--muted);font-size:.85rem}
+    footer .wrap{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+    footer a{color:var(--muted)}
+    @media(max-width:800px){.hero{grid-template-columns:1fr;gap:28px;padding:50px 0 34px}.proof{margin-bottom:56px}.cards{grid-template-columns:1fr}.install{grid-template-columns:1fr}.navlinks{gap:14px}.stat{padding:17px}.footcta{align-items:start;flex-direction:column}section{padding-bottom:52px}}
+    @media(max-width:460px){.wrap{width:calc(100% - 32px)}nav{min-height:66px}.brand{font-size:1.08rem}.mark{width:32px;height:32px}.navlinks a:not(:last-child){display:none}.hero{padding-top:36px}h1{font-size:2.65rem}.actions .btn{flex:1 1 100%}.proof{grid-template-columns:1fr}.stat+.stat{border-left:0;border-top:1px solid var(--line)}.stat{padding:15px 20px}.panel,.card{padding:20px}.footcta{padding:24px}.demo{padding:9px}}
+    @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+  </style>
+</head>
+<body>
+<header>
+  <nav class="wrap" aria-label="Main navigation">
+    <a class="brand" href="#top"><span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="m7 4 13 11-7 1-3 5L7 4Z" fill="white" stroke="white" stroke-linejoin="round"/><path d="M3 4h2M3 8h2M4 1h2" stroke="#bcb0ff" stroke-linecap="round" stroke-width="1.5"/></svg></span>CursorPop</a>
+    <div class="navlinks"><a href="#features">Features</a><a href="#install">How to install</a><a href="https://github.com/LanceOsom/CursorPop">GitHub ↗</a></div>
+  </nav>
+</header>
+<main id="top" class="wrap">
+  <div class="hero">
+    <div>
+      <p class="eyebrow"><span class="dot"></span> Free · Open source · Windows x64</p>
+      <h1>Shake to find your mouse cursor <span class="em">on Windows.</span></h1>
+      <p class="lead">Miss the macOS shake-to-locate feature? Give your mouse a quick wiggle and CursorPop enlarges the pointer, then smoothly brings it back. It stays quietly in your system tray.</p>
+      <div class="actions">
+        <a class="btn primary" href="https://github.com/LanceOsom/CursorPop/releases/download/v1.0.0/cursorpop.exe"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4"/></svg>Download for Windows</a>
+        <a class="btn secondary" href="https://github.com/LanceOsom/CursorPop">View source ↗</a>
+      </div>
+      <p class="small">v1.0.0 · 64-bit portable EXE · No installer needed · <a href="#install">Compatibility &amp; security</a></p>
+    </div>
+    <figure class="demo" id="demo">
+      <div class="demo-top"><span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span><span>CursorPop in action</span><span>0:12</span></div>
+      <video controls muted playsinline preload="metadata" width="800" height="450" poster="data:image/jpeg;base64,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" aria-label="Real CursorPop demonstration: white, black and violet mouse pointers enlarge and return to normal.">
+        <source src="https://raw.githubusercontent.com/LanceOsom/CursorPop/f9556c152f4691f65f8e907055d9ab8706e2d30f/assets/cursorpop.mp4" type="video/mp4">
+        <p><a href="https://github.com/LanceOsom/CursorPop/blob/f9556c152f4691f65f8e907055d9ab8706e2d30f/assets/cursorpop.mp4">Watch the real 12-second demo on GitHub.</a></p>
+      </video>
+      <figcaption class="demo-bottom"><span>Real app footage · Three cursor styles</span><a href="https://github.com/LanceOsom/CursorPop/blob/f9556c152f4691f65f8e907055d9ab8706e2d30f/assets/cursorpop.mp4">Full demo on GitHub ↗</a></figcaption>
+    </figure>
+  </div>
+
+  <div class="proof" aria-label="CursorPop at a glance">
+    <div class="stat"><strong>599.5 KiB</strong><span>Standalone v1.0.0 download</span></div>
+    <div class="stat"><strong>~1.57 MiB</strong><span>Idle private memory, measured in project tests</span></div>
+    <div class="stat"><strong>MIT</strong><span>Free and open source</span></div>
+  </div>
+
+  <section id="features">
+    <p class="section-kicker">Designed to stay out of the way</p>
+    <h2>Find your pointer, not another app.</h2>
+    <p class="section-copy">A tiny native Windows utility, built for a simple job: help you locate the mouse cursor on a busy screen without getting in the way of your work.</p>
+    <div class="cards">
+      <article class="card"><span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m5 3 15 11-8 1-4 6-3-18Z"/><path d="M15 3v4m-2-2h4"/></svg></span><h3>A smooth, natural pop</h3><p>A deliberate shake grows your cursor, proportional to your movement. Stop shaking and it returns to normal.</p></article>
+      <article class="card"><span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 10-12h-7l1-8Z"/></svg></span><h3>Lightweight, unobtrusive</h3><p>Native Rust and Win32 raw input. No global mouse hook or permanent cursor-scheme changes. No overlay waiting at idle.</p></article>
+      <article class="card"><span class="glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v10H4zM8 19h8m-4-4v4"/><path d="m8 10 2 2 4-4"/></svg></span><h3>Respects fullscreen games</h3><p>Automatic fullscreen-game suppression, plus a tray menu for Test Pop, Pause, Reload Config and Quit.</p></article>
+    </div>
+  </section>
+
+  <section id="install">
+    <p class="section-kicker">Ready when you are</p>
+    <h2>Get CursorPop in three steps.</h2>
+    <div class="install">
+      <div class="panel">
+        <ol class="steps">
+          <li><div><strong>Download the official release.</strong>Get the <a href="https://github.com/LanceOsom/CursorPop/releases/download/v1.0.0/cursorpop.exe">portable x64 executable</a> directly from GitHub.</div></li>
+          <li><div><strong>Verify the file before running.</strong>Use Windows PowerShell’s <code>Get-FileHash -Algorithm SHA256 .\cursorpop.exe</code> in the download folder and compare the checksum shown here. The EXE is unsigned; Windows may show a security warning.</div></li>
+          <li><div><strong>Run CursorPop and shake your mouse.</strong>Look for its icon in the system tray. Try <strong style="display:inline">Test Pop</strong> or use Quit at any time.</div></li>
+        </ol>
+      </div>
+      <aside class="panel" aria-label="System requirements and checksum">
+        <h3 style="margin-top:0">Compatibility and release details</h3>
+        <p class="note"><strong>Windows x64 portable executable.</strong> Windows 11 testing is documented, and the maintainer reported successful operation on one Windows 10 PC on December 24, 2026. The exact Windows 10 build and full compatibility matrix are unverified. The planned Store MSIX currently targets Windows 11. Not for macOS or Linux/X11. Native ARM64 and 32-bit builds are not provided.</p>
+        <p class="note">SHA-256 · v1.0.0 · unsigned</p>
+        <code class="hash">ECD4D1A713631FF38251661B867E2BAB1768F6CC5BA039F082CB4B7F73D592DE</code>
+        <p class="status">WinGet submission is <a href="https://github.com/microsoft/winget-pkgs/pull/516029">pending Microsoft review</a>. Download directly for now.</p>
+      </aside>
+    </div>
+  </section>
+
+  <section id="faq">
+    <p class="section-kicker">Frequently asked questions</p>
+    <h2>A little more about CursorPop.</h2>
+    <div class="faq">
+      <details><summary>Is CursorPop free?</summary><p>Yes. Download and use it at no cost under the MIT license. The source is available on GitHub; donations are optional.</p></details>
+      <details><summary>Does it work on Windows 10?</summary><p>The maintainer reported successful operation of the portable CursorPop on one Windows 10 PC on December 24, 2026. The exact OS build and full feature matrix remain unverified. Windows 11 testing is documented; release startup also passed on a hosted Windows Server 2025 runner. The planned Store MSIX is currently Windows 11 only. Please report your Windows version and reproducible results on GitHub.</p></details>
+      <details><summary>Does it need administrator access or change my cursor theme?</summary><p>The portable tool itself does not require an administrator prompt or permanently change your cursor scheme. It uses background raw input and a temporary layered overlay. Some elevated windows and fullscreen applications limit cursor effects.</p></details>
+      <details><summary>Can CursorPop start automatically when I sign in?</summary><p>Yes, if you choose to enable it. For the portable EXE, verify the official download and save it in a permanent folder. Press <strong>Win + R</strong>, enter <code>shell:startup</code>, and press Enter. Right-click an empty area in the Startup folder, choose <strong>New &gt; Shortcut</strong>, then browse to your saved <code>cursorpop.exe</code> and finish. It will launch next time you sign in. To disable it, delete only that shortcut from the Startup folder; use Quit in the tray to stop it now. For the future Microsoft Store version (not published yet), use Windows Settings &gt; Apps &gt; Startup if CursorPop appears there. <a href="https://support.microsoft.com/en-us/windows/experience/startup-boot/configure-startup-applications-in-windows">Microsoft startup guide</a>.</p></details>
+      <details><summary>Can I use a custom mouse pointer?</summary><p>CursorPop uses your active system normal arrow theme by default. To enlarge an app’s own cursor, open config.toml from the tray, set <code>arrow_only_pop = false</code>, save, and choose Reload Config.</p></details>
+      <details><summary>Why does Windows show a security warning?</summary><p>The v1.0.0 executable is not code-signed. Verify the official GitHub release and the published checksum before deciding whether to run it. The source and technical documentation are available on GitHub.</p></details>
+    </div>
+  </section>
+
+  <div class="footcta"><div><h2>Little utility. Big relief.</h2><p>Built by Lance Apigo. If CursorPop helps you, feedback and optional support are welcome.</p></div><div class="actions"><a class="btn secondary" href="https://buymeacoffee.com/lanceosom">Support the project ↗</a><a class="btn primary" href="https://github.com/LanceOsom/CursorPop/issues">Give feedback ↗</a></div></div>
+</main>
+<footer><div class="wrap"><span>CursorPop · MIT licensed · A project by LanceOsom</span><span><a href="https://github.com/LanceOsom/CursorPop/releases/tag/v1.0.0">Release notes</a> · <a href="https://github.com/LanceOsom/CursorPop">Source code</a> · <a href="https://github.com/LanceOsom/CursorPop/blob/v1.0.0/LICENSE">License</a></span></div></footer>
+</body>
+</html>
