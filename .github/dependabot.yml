@@ -1,0 +1,39 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Manila
+    open-pull-requests-limit: 1
+    # Patch locked dependencies; minor updates only for stable-major serde.
+    # Pre-1.0 windows-sys and toml may break on minor changes.
+    # The allow update-types filter applies to version updates, not security updates.
+    allow:
+      - dependency-type: all
+        update-types: ["version-update:semver-patch"]
+      - dependency-name: serde
+        update-types: ["version-update:semver-minor"]
+    groups:
+      cargo-compatible-version-updates:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [patch, minor]
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Manila
+    open-pull-requests-limit: 1
+    allow:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-patch", "version-update:semver-minor"]
+    groups:
+      actions-compatible-version-updates:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: [patch, minor]
