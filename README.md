@@ -6,9 +6,19 @@ smoothly enlarges the mouse cursor when you shake it in place — the macOS
 
 ## Try CursorPop
 
-[Download CursorPop v1.0.0 for Windows x64](https://github.com/LanceOsom/CursorPop/releases/tag/v1.0.0). The portable executable is about 600 KiB. Verify the published SHA-256 checksum in the release notes, then run it and shake your mouse. Right-click the tray icon for **Test Pop**, Pause/Resume, Reload Config or Quit.
+**[Download cursorpop.exe (Windows x64, v1.0.0)](https://github.com/LanceOsom/CursorPop/releases/download/v1.0.0/cursorpop.exe)**
 
-The portable executable is unsigned; Windows may display a SmartScreen warning. Review the release notes and remaining test limitations before deciding whether to run it. Feedback and reproducible bug reports are welcome via [Issues](https://github.com/LanceOsom/CursorPop/issues).
+Portable, about 600 KiB. [Release notes and checksum](https://github.com/LanceOsom/CursorPop/releases/tag/v1.0.0) | [Project website and demo](https://lanceosom.github.io/CursorPop/)
+
+1. Download the EXE from the official GitHub release.
+2. In PowerShell, open the download folder and run `Get-FileHash -Algorithm SHA256 .\cursorpop.exe`. Compare the hash with the official release notes. Do not run a file if its checksum differs.
+3. Run CursorPop and shake your mouse. It stays in the Windows tray; right-click its icon for **Test Pop**, Pause/Resume, Reload Config or Quit.
+
+The executable is unsigned, so Windows may display a SmartScreen warning. Review the release notes, known limitations and source before deciding whether to run it.
+
+**Update or remove:** Quit CursorPop from its tray before replacing or deleting the portable EXE. If you created a startup shortcut, keep it pointed to the new EXE or remove it when uninstalling. Your config remains separate from the executable.
+
+**Feedback:** [Report a bug or compatibility result](https://github.com/LanceOsom/CursorPop/issues/new/choose), [suggest an improvement](https://github.com/LanceOsom/CursorPop/issues/new/choose), or [report a security vulnerability privately](https://github.com/LanceOsom/CursorPop/security/advisories/new). Please remove personal information from logs and screenshots.
 
 ## See it in action
 
