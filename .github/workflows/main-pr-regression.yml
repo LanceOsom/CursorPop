@@ -1,0 +1,48 @@
+name: CursorPop main PR regression
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-gnu-regression:
+    name: CursorPop Windows GNU regression
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      RUST_TOOLCHAIN: 1.100.1-x86_64-pc-windows-gnu
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Verify Windows GNU build prerequisites
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $mingw = Join-Path $env:SystemDrive 'msys64\mingw64\bin'
+          if (!(Test-Path -LiteralPath $mingw -PathType Container)) {
+            throw 'Expected MinGW tool directory is missing on the Windows runner'
+          }
+          $env:PATH = "$mingw;$env:PATH"
+          Get-Command windres,gcc -ErrorAction Stop | Format-List Name,Source
+          $mingw | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          rustup run $env:RUST_TOOLCHAIN rustc --version --verbose
+      - name: Locked Windows GNU regression tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup run $env:RUST_TOOLCHAIN cargo test --locked --all-targets
+      - name: Locked Windows GNU release compile (not published)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup run $env:RUST_TOOLCHAIN cargo build --locked --release
