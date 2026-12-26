@@ -27,7 +27,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          $mingw = Join-Path $env:SystemDrive 'msys64\mingw64\bin'
+          $mingw = Join-Path $env:SystemDrive 'mingw64\bin'
           if (!(Test-Path -LiteralPath $mingw -PathType Container)) {
             throw 'Expected MinGW tool directory is missing on the Windows runner'
           }
