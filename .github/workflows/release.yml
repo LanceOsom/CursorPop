@@ -1,0 +1,133 @@
+name: CursorPop release
+
+# Runs only when a version tag such as v1.0.1 is pushed.
+# 1. Builds and tests cursorpop.exe with the same locked toolchain as the PR checks.
+# 2. Publishes a GitHub release with the exe, its SHA-256 and notes generated from commits.
+# 3. Optionally sends the winget update. Off unless the repository variable
+#    CURSORPOP_WINGET_ENABLED is "true" and the WINGET_TOKEN secret exists.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cursorpop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish GitHub release
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      RUST_TOOLCHAIN: 1.100.1-x86_64-pc-windows-gnu
+      TAG: ${{ github.ref_name }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Check tag matches Cargo.toml version
+        id: version
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:TAG -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Tag '$env:TAG' is not of the form vMAJOR.MINOR.PATCH"
+          }
+          $version = $Matches[1]
+          $cargo = Get-Content -LiteralPath Cargo.toml -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw 'Could not read the package version from Cargo.toml'
+          }
+          if ($Matches[1] -ne $version) {
+            throw "Tag $env:TAG does not match Cargo.toml version $($Matches[1]); bump Cargo.toml first"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Verify Windows GNU build prerequisites
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $mingw = Join-Path $env:SystemDrive 'mingw64\bin'
+          if (!(Test-Path -LiteralPath $mingw -PathType Container)) {
+            throw 'Expected MinGW tool directory is missing on the Windows runner'
+          }
+          $env:PATH = "$mingw;$env:PATH"
+          Get-Command windres,gcc -ErrorAction Stop | Format-List Name,Source
+          $mingw | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          rustup run $env:RUST_TOOLCHAIN rustc --version --verbose
+      - name: Locked Windows GNU regression tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup run $env:RUST_TOOLCHAIN cargo test --locked --all-targets
+      - name: Locked Windows GNU release build
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup run $env:RUST_TOOLCHAIN cargo build --locked --release
+      - name: Write checksum and release notes
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'target/release/cursorpop.exe'
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash
+          $size = (Get-Item -LiteralPath $exe).Length
+          $lines = @(
+            "Portable Windows x64 build, $size bytes, unsigned.",
+            '',
+            "SHA-256: ``$hash``",
+            '',
+            'Check it in PowerShell before running: `Get-FileHash -Algorithm SHA256 .\cursorpop.exe`. Do not run the file if the checksum differs.'
+          )
+          $lines | Set-Content -LiteralPath "$env:RUNNER_TEMP/notes.md" -Encoding utf8
+          "$hash  cursorpop.exe" | Set-Content -LiteralPath "$env:RUNNER_TEMP/cursorpop.exe.sha256" -Encoding ascii
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          gh release create $env:TAG `
+            target/release/cursorpop.exe `
+            "$env:RUNNER_TEMP/cursorpop.exe.sha256" `
+            --repo $env:GITHUB_REPOSITORY `
+            --verify-tag `
+            --title "CursorPop $env:TAG" `
+            --notes-file "$env:RUNNER_TEMP/notes.md" `
+            --generate-notes
+
+  winget:
+    name: Send winget update
+    needs: release
+    if: ${{ vars.CURSORPOP_WINGET_ENABLED == 'true' }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions: {}
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Submit update to microsoft/winget-pkgs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ([string]::IsNullOrEmpty($env:WINGET_TOKEN)) {
+            throw 'CURSORPOP_WINGET_ENABLED is true but the WINGET_TOKEN secret is not set'
+          }
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v$env:VERSION/cursorpop.exe"
+          $tool = Join-Path $env:RUNNER_TEMP 'wingetcreate.exe'
+          Invoke-WebRequest -Uri 'https://aka.ms/wingetcreate/latest' -OutFile $tool
+          & $tool update LanceOsom.CursorPop --version $env:VERSION --urls $url --submit --token $env:WINGET_TOKEN
