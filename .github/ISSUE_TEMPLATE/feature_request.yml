@@ -1,0 +1,25 @@
+name: Suggest an improvement
+description: Request a practical feature or usability improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to do?
+    validations:
+      required: true
+  - type: textarea
+    id: missing
+    attributes:
+      label: What's frustrating or missing today?
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would a good outcome look like?
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and how you use CursorPop
+      description: Optional. Please leave out personal or sensitive information.

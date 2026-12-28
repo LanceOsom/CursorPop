@@ -1,0 +1,55 @@
+name: Bug or compatibility report
+description: Report a reproducible CursorPop problem or a Windows compatibility result
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing CursorPop. Remove personal paths, usernames and anything sensitive from logs and screenshots. Security vulnerabilities go to [private vulnerability reporting](https://github.com/LanceOsom/CursorPop/security/advisories/new), not here.
+  - type: input
+    id: version
+    attributes:
+      label: CursorPop version and download source
+      placeholder: "1.0.0 from GitHub releases"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version, build and architecture
+      description: Run `winver`; add x64 or ARM64 if you know it.
+      placeholder: "Windows 11 24H2, build 26100, x64"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      value: |
+        1.
+        2.
+        3.
+  - type: dropdown
+    id: test-pop
+    attributes:
+      label: Does Test Pop from the tray menu work?
+      options:
+        - "Yes"
+        - "No"
+        - Didn't try
+  - type: textarea
+    id: setup
+    attributes:
+      label: Relevant setup
+      description: Monitor count, display scaling, cursor theme, Windows Magnifier or a fullscreen app, if relevant.
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Screenshot or diagnostic excerpt
+      description: Optional. A small, redacted excerpt from `--debug` is enough.
